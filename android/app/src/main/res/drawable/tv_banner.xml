@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Deep living-room slate navy backdrop -->
+    <path
+        android:fillColor="#0E1A2E"
+        android:pathData="M0,0h320v180h-320z" />
+    <!-- Subtle diagonal sky-blue brand accent band -->
+    <path
+        android:fillColor="#162946"
+        android:pathData="M0,120 L320,56 L320,180 L0,180 Z" />
+    <!-- Brand rounded emblem -->
+    <path
+        android:fillColor="#4388E8"
+        android:pathData="M132,46 h56 a18,18 0 0,1 18,18 v52 a18,18 0 0,1 -18,18 h-56 a18,18 0 0,1 -18,-18 v-52 a18,18 0 0,1 18,-18 z" />
+    <!-- Play glyph -->
+    <path
+        android:fillColor="#FBFDFF"
+        android:pathData="M150,72 L180,90 L150,108 Z" />
+</vector>

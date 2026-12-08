@@ -1,0 +1,1461 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:bears_video/common/platform/app_platform_controller.dart';
+import 'package:bears_video/common/widgets/app_vector_icon.dart';
+import 'package:bears_video/core/services/episode_download_repository.dart';
+import 'package:bears_video/core/services/episode_history_repository.dart';
+import 'package:bears_video/features/player/media_kit_player_controller.dart';
+import 'package:bears_video/features/player/video_detail_providers.dart';
+import 'package:bears_video/features/svg/bears_svg.dart';
+import 'package:bears_video/src/rust/models/danmaku_item.dart';
+import 'package:bears_video/src/rust/models/video_detail.dart';
+import 'package:bears_video/tv/theme/tv_theme.dart';
+import 'package:bears_video/tv/widgets/tv_focusable.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_svg/flutter_svg.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:media_kit_video/media_kit_video.dart';
+
+const _tvSeekStep = Duration(seconds: 10);
+const _tvHudAutoHideDuration = Duration(seconds: 6);
+const _tvProgressSaveInterval = Duration(seconds: 5);
+const _tvSpeedOptions = <double>[0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+
+enum _TvPlayerDrawerTab { episodes, speed }
+
+String _formatTvClock(Duration duration) {
+  final totalSeconds = duration.inSeconds.clamp(0, 86400 * 10);
+  final hours = totalSeconds ~/ 3600;
+  final minutes = (totalSeconds % 3600) ~/ 60;
+  final seconds = totalSeconds % 60;
+  String two(int value) => value.toString().padLeft(2, '0');
+  return hours > 0
+      ? '${two(hours)}:${two(minutes)}:${two(seconds)}'
+      : '${two(minutes)}:${two(seconds)}';
+}
+
+/// Full-screen Android TV remote-first video player.
+///
+/// Remote controls:
+/// - Left / Right / Rewind / FastForward: seek -10s / +10s with live preview HUD
+/// - Center / Enter / PlayPause / Space: toggle play/pause when HUD is hidden
+/// - Up / Down / Menu / Info: reveal interactive HUD (Play, Next/Prev, Episodes, Speed, Danmaku)
+/// - Back: close drawer -> hide HUD -> double-back within 2s to exit player
+class TvFullScreenPlayerPage extends ConsumerStatefulWidget {
+  const TvFullScreenPlayerPage({
+    super.key,
+    required this.videoId,
+    this.initialTitle = '',
+    this.overrideLocalRecord,
+  });
+
+  final int videoId;
+  final String initialTitle;
+  final EpisodeDownloadRecord? overrideLocalRecord;
+
+  @override
+  ConsumerState<TvFullScreenPlayerPage> createState() =>
+      _TvFullScreenPlayerPageState();
+}
+
+class _TvFullScreenPlayerPageState
+    extends ConsumerState<TvFullScreenPlayerPage> {
+  MediaKitPlayerController? _controller;
+  String? _loadedSignature;
+  bool _isInitializing = false;
+  Object? _loadError;
+  bool _completedTriggered = false;
+
+  bool _hudVisible = true;
+  bool _drawerOpen = false;
+  _TvPlayerDrawerTab _drawerTab = _TvPlayerDrawerTab.episodes;
+  int _drawerSourceIndex = 0;
+
+  Duration? _seekPreviewPosition;
+  Timer? _seekCommitTimer;
+  Timer? _hudHideTimer;
+  Timer? _progressSaveTimer;
+  DateTime? _lastBackPressedAt;
+  String? _statusToast;
+  Timer? _statusToastTimer;
+
+  final FocusNode _rootKeyFocusNode = FocusNode(debugLabel: 'tv-player-root');
+  final FocusNode _playPauseButtonFocusNode = FocusNode(
+    debugLabel: 'tv-player-play-pause',
+  );
+  late final AppPlatformController _platformController;
+  late final EpisodeHistoryRepository _historyRepository;
+  EpisodeSelection _lastSelection = const EpisodeSelection(
+    sourceIndex: 0,
+    episodeIndex: 0,
+    historyRestored: false,
+  );
+  bool _disposed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _platformController = ref.read(appPlatformControllerProvider);
+    _historyRepository = ref.read(episodeHistoryRepositoryProvider);
+    _lastSelection = ref.read(episodeSelectionProvider(widget.videoId));
+    _scheduleHudAutoHide();
+    _progressSaveTimer = Timer.periodic(_tvProgressSaveInterval, (_) {
+      unawaited(_persistProgress());
+    });
+    if (widget.overrideLocalRecord != null) {
+      unawaited(
+        _openMedia(
+          signature: 'local:${widget.overrideLocalRecord!.localPath}',
+          playbackData: VideoPlaybackData(
+            url: widget.overrideLocalRecord!.localPath,
+            headers: const {},
+            isLocal: true,
+          ),
+        ),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _seekCommitTimer?.cancel();
+    _hudHideTimer?.cancel();
+    _progressSaveTimer?.cancel();
+    _statusToastTimer?.cancel();
+    final controller = _controller;
+    _controller = null;
+    if (controller != null) {
+      controller.removeListener(_onPlayerValueChanged);
+      unawaited(_persistProgressForController(controller));
+      unawaited(controller.release());
+    }
+    unawaited(_platformController.setPlaybackActive(false));
+    _rootKeyFocusNode.dispose();
+    _playPauseButtonFocusNode.dispose();
+    super.dispose();
+  }
+
+  void _showToast(String message) {
+    _statusToastTimer?.cancel();
+    setState(() => _statusToast = message);
+    _statusToastTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _statusToast = null);
+    });
+  }
+
+  void _scheduleHudAutoHide() {
+    _hudHideTimer?.cancel();
+    _hudHideTimer = Timer(_tvHudAutoHideDuration, () {
+      if (!mounted || _drawerOpen) return;
+      final isPlaying = _controller?.value.isPlaying ?? false;
+      if (isPlaying) {
+        setState(() => _hudVisible = false);
+        _rootKeyFocusNode.requestFocus();
+      }
+    });
+  }
+
+  void _revealHud({bool focusPlayButton = false}) {
+    if (!_hudVisible) {
+      setState(() => _hudVisible = true);
+    }
+    _scheduleHudAutoHide();
+    if (focusPlayButton) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _hudVisible && !_drawerOpen) {
+          _playPauseButtonFocusNode.requestFocus();
+        }
+      });
+    }
+  }
+
+  void _openDrawer(_TvPlayerDrawerTab tab) {
+    final selection = ref.read(episodeSelectionProvider(widget.videoId));
+    _hudHideTimer?.cancel();
+    setState(() {
+      _drawerTab = tab;
+      _drawerSourceIndex = selection.sourceIndex;
+      _drawerOpen = true;
+      _hudVisible = true;
+    });
+  }
+
+  void _closeDrawer() {
+    if (!_drawerOpen) return;
+    setState(() => _drawerOpen = false);
+    _revealHud(focusPlayButton: true);
+  }
+
+  Future<void> _openMedia({
+    required String signature,
+    required VideoPlaybackData playbackData,
+  }) async {
+    if (_loadedSignature == signature && _controller != null) return;
+    _loadedSignature = signature;
+    _completedTriggered = false;
+
+    final previous = _controller;
+    _controller = null;
+    if (previous != null) {
+      await _persistProgressForController(previous);
+      previous.removeListener(_onPlayerValueChanged);
+      unawaited(previous.release());
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _isInitializing = true;
+      _loadError = null;
+    });
+
+    final nextController = playbackData.isLocal
+        ? MediaKitPlayerController.file(File(playbackData.url))
+        : MediaKitPlayerController.network(
+            playbackData.url,
+            httpHeaders: playbackData.headers,
+          );
+
+    try {
+      await nextController.initialize();
+      if (!mounted || _loadedSignature != signature) {
+        await nextController.release();
+        return;
+      }
+
+      final speed = ref.read(playbackSpeedProvider);
+      if (speed != 1.0) {
+        await nextController.setPlaybackSpeed(speed);
+      }
+
+      // Restore resume position from local watch history when matching episode.
+      final selection = ref.read(episodeSelectionProvider(widget.videoId));
+      if (widget.overrideLocalRecord == null) {
+        final history = await ref
+            .read(episodeHistoryRepositoryProvider)
+            .getHistory(widget.videoId);
+        if (history != null &&
+            history.sourceIndex == selection.sourceIndex &&
+            history.episodeIndex == selection.episodeIndex &&
+            history.watchedPositionMs > 5000) {
+          final total = nextController.value.duration.inMilliseconds;
+          final resumeMs = history.watchedPositionMs;
+          if (total <= 0 || resumeMs < total - 15000) {
+            await nextController.seekTo(Duration(milliseconds: resumeMs));
+            if (mounted) {
+              _showToast(
+                '已续播至 ${_formatTvClock(Duration(milliseconds: resumeMs))}',
+              );
+            }
+          }
+        }
+        final detail = ref
+            .read(videoDetailProvider(widget.videoId))
+            .valueOrNull;
+        if (detail != null) {
+          unawaited(
+            ref
+                .read(episodeHistoryRepositoryProvider)
+                .savePlaybackMetadata(
+                  videoId: widget.videoId,
+                  sourceIndex: selection.sourceIndex,
+                  episodeIndex: selection.episodeIndex,
+                  videoDetail: detail,
+                ),
+          );
+        }
+      }
+
+      nextController.addListener(_onPlayerValueChanged);
+      _controller = nextController;
+      await nextController.play();
+      unawaited(_platformController.setPlaybackActive(true));
+      if (mounted) {
+        setState(() => _isInitializing = false);
+        _scheduleHudAutoHide();
+      }
+    } catch (error) {
+      await nextController.release();
+      if (mounted && _loadedSignature == signature) {
+        setState(() {
+          _isInitializing = false;
+          _loadError = error;
+          _hudVisible = true;
+        });
+      }
+    }
+  }
+
+  void _onPlayerValueChanged() {
+    final controller = _controller;
+    if (controller == null || !mounted || _disposed) return;
+    final val = controller.value;
+    unawaited(_platformController.setPlaybackActive(val.isPlaying));
+
+    // Auto-advance to the next episode upon completion.
+    if (!_completedTriggered &&
+        val.isInitialized &&
+        !val.isPlaying &&
+        val.duration > const Duration(seconds: 5) &&
+        val.position >= val.duration - const Duration(milliseconds: 800)) {
+      _completedTriggered = true;
+      _playNextEpisode(autoAdvance: true);
+    }
+  }
+
+  Future<void> _persistProgress() async {
+    final controller = _controller;
+    if (controller == null) return;
+    await _persistProgressForController(controller);
+  }
+
+  Future<void> _persistProgressForController(
+    MediaKitPlayerController controller,
+  ) async {
+    if (widget.overrideLocalRecord != null) return;
+    final val = controller.value;
+    if (!val.isInitialized || val.duration <= Duration.zero) return;
+    final selection = mounted && !_disposed
+        ? ref.read(episodeSelectionProvider(widget.videoId))
+        : _lastSelection;
+    try {
+      await _historyRepository.savePlaybackProgress(
+        videoId: widget.videoId,
+        sourceIndex: selection.sourceIndex,
+        episodeIndex: selection.episodeIndex,
+        watchedPositionMs: val.position.inMilliseconds,
+        totalDurationMs: val.duration.inMilliseconds,
+      );
+    } catch (_) {}
+  }
+
+  void _togglePlayPause() {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    if (controller.value.isPlaying) {
+      unawaited(controller.pause());
+      setState(() => _hudVisible = true);
+      _hudHideTimer?.cancel();
+    } else {
+      unawaited(controller.play());
+      _revealHud();
+    }
+  }
+
+  void _seekRelative(Duration delta) {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    final duration = controller.value.duration;
+    if (duration <= Duration.zero) return;
+
+    final base = _seekPreviewPosition ?? controller.value.position;
+    final targetMs = (base + delta).inMilliseconds.clamp(
+      0,
+      duration.inMilliseconds,
+    );
+    final target = Duration(milliseconds: targetMs);
+
+    setState(() {
+      _seekPreviewPosition = target;
+      _hudVisible = true;
+    });
+    _scheduleHudAutoHide();
+
+    _seekCommitTimer?.cancel();
+    _seekCommitTimer = Timer(const Duration(milliseconds: 350), () {
+      final pending = _seekPreviewPosition;
+      if (pending == null || !mounted) return;
+      setState(() => _seekPreviewPosition = null);
+      unawaited(controller.seekTo(pending));
+    });
+  }
+
+  bool _hasNextEpisode(FrontendVideoDetail? detail, EpisodeSelection sel) {
+    if (widget.overrideLocalRecord != null || detail == null) return false;
+    if (sel.sourceIndex >= detail.playSources.length) return false;
+    return sel.episodeIndex + 1 < detail.playSources[sel.sourceIndex].episodes.length;
+  }
+
+  bool _hasPrevEpisode(FrontendVideoDetail? detail, EpisodeSelection sel) {
+    if (widget.overrideLocalRecord != null || detail == null) return false;
+    return sel.episodeIndex > 0;
+  }
+
+  void _playNextEpisode({bool autoAdvance = false}) {
+    final detail = ref.read(videoDetailProvider(widget.videoId)).valueOrNull;
+    final sel = ref.read(episodeSelectionProvider(widget.videoId));
+    if (!_hasNextEpisode(detail, sel)) {
+      if (autoAdvance) _showToast('本线路已播放至最后一集');
+      return;
+    }
+    final nextIndex = sel.episodeIndex + 1;
+    ref
+        .read(episodeSelectionProvider(widget.videoId).notifier)
+        .selectEpisode(nextIndex);
+    final label = detail!.playSources[sel.sourceIndex].episodes[nextIndex].label;
+    _showToast(autoAdvance ? '即将自动播放 $label' : '切换至 $label');
+  }
+
+  void _playPrevEpisode() {
+    final detail = ref.read(videoDetailProvider(widget.videoId)).valueOrNull;
+    final sel = ref.read(episodeSelectionProvider(widget.videoId));
+    if (!_hasPrevEpisode(detail, sel)) return;
+    final prevIndex = sel.episodeIndex - 1;
+    ref
+        .read(episodeSelectionProvider(widget.videoId).notifier)
+        .selectEpisode(prevIndex);
+    final label = detail!.playSources[sel.sourceIndex].episodes[prevIndex].label;
+    _showToast('切换至 $label');
+  }
+
+  void _setPlaybackSpeed(double speed) {
+    ref.read(playbackSpeedProvider.notifier).state = speed;
+    final controller = _controller;
+    if (controller != null && controller.value.isInitialized) {
+      unawaited(controller.setPlaybackSpeed(speed));
+    }
+    _showToast('倍速已切换为 ${speed}x');
+  }
+
+  void _handlePop(bool didPop, Object? result) {
+    if (didPop) return;
+    if (_drawerOpen) {
+      _closeDrawer();
+      return;
+    }
+    if (_hudVisible && (_controller?.value.isPlaying ?? false)) {
+      setState(() => _hudVisible = false);
+      _rootKeyFocusNode.requestFocus();
+      return;
+    }
+    final now = DateTime.now();
+    if (_lastBackPressedAt != null &&
+        now.difference(_lastBackPressedAt!) < const Duration(seconds: 2)) {
+      Navigator.of(context).pop();
+      return;
+    }
+    _lastBackPressedAt = now;
+    _showToast('再按一次返回键退出播放');
+  }
+
+  KeyEventResult _handleRemoteKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+
+    if (key == LogicalKeyboardKey.mediaPlayPause) {
+      if (event is KeyDownEvent) _togglePlayPause();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaPlay) {
+      if (event is KeyDownEvent) unawaited(_controller?.play());
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaPause) {
+      if (event is KeyDownEvent) unawaited(_controller?.pause());
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaRewind) {
+      _seekRelative(-_tvSeekStep);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaFastForward) {
+      _seekRelative(_tvSeekStep);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.contextMenu ||
+        key == LogicalKeyboardKey.info) {
+      if (event is KeyDownEvent) {
+        if (_drawerOpen) {
+          _closeDrawer();
+        } else {
+          _openDrawer(_TvPlayerDrawerTab.episodes);
+        }
+      }
+      return KeyEventResult.handled;
+    }
+
+    // When drawer is open, let standard focus traversal navigate inside drawer.
+    if (_drawerOpen) {
+      return KeyEventResult.ignored;
+    }
+
+    // When HUD is hidden, capture D-pad keys directly for ergonomic leanback control.
+    if (!_hudVisible) {
+      if (key == LogicalKeyboardKey.arrowLeft) {
+        _seekRelative(-_tvSeekStep);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowRight) {
+        _seekRelative(_tvSeekStep);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.select ||
+          key == LogicalKeyboardKey.enter ||
+          key == LogicalKeyboardKey.numpadEnter ||
+          key == LogicalKeyboardKey.space ||
+          key == LogicalKeyboardKey.gameButtonA) {
+        if (event is KeyDownEvent) _togglePlayPause();
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowUp ||
+          key == LogicalKeyboardKey.arrowDown) {
+        if (event is KeyDownEvent) _revealHud(focusPlayButton: true);
+        return KeyEventResult.handled;
+      }
+    }
+
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final selection = ref.watch(episodeSelectionProvider(widget.videoId));
+    _lastSelection = selection;
+    final detailAsync = ref.watch(videoDetailProvider(widget.videoId));
+    final detail = detailAsync.valueOrNull;
+    final danmakuEnabled = ref.watch(danmakuEnabledProvider);
+    final playbackSpeed = ref.watch(playbackSpeedProvider);
+
+    AsyncValue<VideoPlaybackData>? playbackAsync;
+    if (widget.overrideLocalRecord == null) {
+      final resolvedPlayback = ref.watch(
+        specifiedVideoUrlProvider(widget.videoId),
+      );
+      playbackAsync = resolvedPlayback;
+      resolvedPlayback.whenData((playbackData) {
+        final sig =
+            '${widget.videoId}:${selection.sourceIndex}:${selection.episodeIndex}:${playbackData.url}';
+        if (_loadedSignature != sig) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              unawaited(_openMedia(signature: sig, playbackData: playbackData));
+            }
+          });
+        }
+      });
+    }
+
+    final danmakuAsync = widget.overrideLocalRecord != null
+        ? const AsyncValue<List<DanmakuItem>>.data([])
+        : ref.watch(
+            danmakuListProvider((
+              videoId: widget.videoId,
+              sourceIndex: selection.sourceIndex,
+              episodeIndex: selection.episodeIndex,
+            )),
+          );
+
+    final title = detail?.videoInfo.vodInfo.vodName.isNotEmpty == true
+        ? detail!.videoInfo.vodInfo.vodName
+        : widget.initialTitle;
+    final episodeLabel = widget.overrideLocalRecord != null
+        ? widget.overrideLocalRecord!.episodeLabel
+        : ref.watch(currentEpisodeLabelProvider(widget.videoId)) ?? '';
+    final sourceName = widget.overrideLocalRecord != null
+        ? '${widget.overrideLocalRecord!.sourceName}（离线）'
+        : (detail != null && selection.sourceIndex < detail.playSources.length
+              ? detail.playSources[selection.sourceIndex].name
+              : '');
+
+    final controller = _controller;
+    final playbackError = _loadError ?? playbackAsync?.error;
+
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: _handlePop,
+      child: Focus(
+        focusNode: _rootKeyFocusNode,
+        autofocus: true,
+        onKeyEvent: _handleRemoteKey,
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          body: GestureDetector(
+            behavior: HitTestBehavior.translucent,
+            onTap: () {
+              if (_drawerOpen) {
+                _closeDrawer();
+              } else if (_hudVisible) {
+                setState(() => _hudVisible = false);
+              } else {
+                _revealHud(focusPlayButton: true);
+              }
+            },
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                if (controller != null)
+                  Center(
+                    child: Video(
+                      controller: controller.videoController,
+                      controls: NoVideoControls,
+                      fit: BoxFit.contain,
+                    ),
+                  ),
+                if (controller != null && danmakuEnabled)
+                  IgnorePointer(
+                    child: _TvDanmakuOverlay(
+                      controller: controller,
+                      items: danmakuAsync.valueOrNull ?? const [],
+                    ),
+                  ),
+                if (_isInitializing ||
+                    (playbackAsync?.isLoading ?? false) ||
+                    (controller != null && controller.value.isBuffering))
+                  const Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        CircularProgressIndicator(color: TvColors.primary),
+                        SizedBox(height: 14),
+                        Text(
+                          '正在缓冲视频...',
+                          style: TextStyle(fontSize: 16, color: Colors.white),
+                        ),
+                      ],
+                    ),
+                  ),
+                if (playbackError != null)
+                  Center(
+                    child: Container(
+                      constraints: const BoxConstraints(maxWidth: 520),
+                      padding: const EdgeInsets.all(28),
+                      decoration: BoxDecoration(
+                        color: TvColors.surface.withValues(alpha: 0.94),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: TvColors.border),
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const AppVectorIcon(
+                            AppVectorIcons.circleAlert,
+                            size: 42,
+                            color: TvColors.danger,
+                          ),
+                          const SizedBox(height: 14),
+                          const Text(
+                            '视频播放失败',
+                            style: TextStyle(fontSize: 22, color: Colors.white),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            '$playbackError',
+                            maxLines: 3,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              fontSize: 14,
+                              color: TvColors.textSecondary,
+                            ),
+                          ),
+                          const SizedBox(height: 20),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              TvActionButton(
+                                label: '退出播放',
+                                variant: TvButtonVariant.secondary,
+                                onPressed: () => Navigator.of(context).pop(),
+                              ),
+                              const SizedBox(width: 12),
+                              if (detail != null &&
+                                  detail.playSources.length > 1)
+                                TvActionButton(
+                                  label: '切换线路',
+                                  variant: TvButtonVariant.secondary,
+                                  onPressed: () =>
+                                      _openDrawer(_TvPlayerDrawerTab.episodes),
+                                ),
+                              const SizedBox(width: 12),
+                              TvActionButton(
+                                label: '重试',
+                                variant: TvButtonVariant.primary,
+                                autofocus: true,
+                                onPressed: () {
+                                  _loadedSignature = null;
+                                  setState(() => _loadError = null);
+                                  ref.invalidate(
+                                    specifiedVideoUrlProvider(widget.videoId),
+                                  );
+                                },
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                // Interactive 10-foot HUD overlay
+                AnimatedOpacity(
+                  opacity: _hudVisible && !_drawerOpen ? 1.0 : 0.0,
+                  duration: MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 180),
+                  child: IgnorePointer(
+                    ignoring: !_hudVisible || _drawerOpen,
+                    child: _TvPlayerHudOverlay(
+                      title: title,
+                      episodeLabel: episodeLabel,
+                      sourceName: sourceName,
+                      controller: controller,
+                      seekPreviewPosition: _seekPreviewPosition,
+                      danmakuEnabled: danmakuEnabled,
+                      playbackSpeed: playbackSpeed,
+                      hasPrevEpisode: _hasPrevEpisode(detail, selection),
+                      hasNextEpisode: _hasNextEpisode(detail, selection),
+                      canSelectEpisodes:
+                          widget.overrideLocalRecord == null && detail != null,
+                      playPauseFocusNode: _playPauseButtonFocusNode,
+                      onExit: () => Navigator.of(context).pop(),
+                      onTogglePlayPause: _togglePlayPause,
+                      onSeekBackward: () => _seekRelative(-_tvSeekStep),
+                      onSeekForward: () => _seekRelative(_tvSeekStep),
+                      onPrevEpisode: _playPrevEpisode,
+                      onNextEpisode: () => _playNextEpisode(),
+                      onOpenEpisodes: () =>
+                          _openDrawer(_TvPlayerDrawerTab.episodes),
+                      onOpenSpeed: () => _openDrawer(_TvPlayerDrawerTab.speed),
+                      onToggleDanmaku: () {
+                        final next = !danmakuEnabled;
+                        ref.read(danmakuEnabledProvider.notifier).state = next;
+                        _showToast(next ? '弹幕已开启' : '弹幕已关闭');
+                        _scheduleHudAutoHide();
+                      },
+                    ),
+                  ),
+                ),
+                // Right Slide-in Drawer (Episodes / Sources / Speed)
+                if (_drawerOpen)
+                  Positioned.fill(
+                    child: Container(
+                      color: const Color(0x88040810),
+                      alignment: Alignment.centerRight,
+                      child: _TvPlayerSideDrawer(
+                        tab: _drawerTab,
+                        detail: detail,
+                        activeSourceIndex: selection.sourceIndex,
+                        activeEpisodeIndex: selection.episodeIndex,
+                        previewSourceIndex: _drawerSourceIndex,
+                        playbackSpeed: playbackSpeed,
+                        onClose: _closeDrawer,
+                        onSelectTab: (tab) => setState(() => _drawerTab = tab),
+                        onSelectPreviewSource: (idx) =>
+                            setState(() => _drawerSourceIndex = idx),
+                        onSelectEpisode: (sourceIdx, epIdx) {
+                          ref
+                              .read(
+                                episodeSelectionProvider(
+                                  widget.videoId,
+                                ).notifier,
+                              )
+                              .select(
+                                sourceIndex: sourceIdx,
+                                episodeIndex: epIdx,
+                              );
+                          _closeDrawer();
+                        },
+                        onSelectSpeed: (speed) {
+                          _setPlaybackSpeed(speed);
+                          _closeDrawer();
+                        },
+                      ),
+                    ),
+                  ),
+                if (_statusToast != null)
+                  Positioned(
+                    bottom: _hudVisible ? 156 : 56,
+                    left: 0,
+                    right: 0,
+                    child: IgnorePointer(
+                      child: Center(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 20,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: TvColors.surfaceElevated.withValues(
+                              alpha: 0.92,
+                            ),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: TvColors.border),
+                          ),
+                          child: Text(
+                            _statusToast!,
+                            style: const TextStyle(
+                              fontSize: 16,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _TvPlayerHudOverlay extends StatelessWidget {
+  const _TvPlayerHudOverlay({
+    required this.title,
+    required this.episodeLabel,
+    required this.sourceName,
+    required this.controller,
+    required this.seekPreviewPosition,
+    required this.danmakuEnabled,
+    required this.playbackSpeed,
+    required this.hasPrevEpisode,
+    required this.hasNextEpisode,
+    required this.canSelectEpisodes,
+    required this.playPauseFocusNode,
+    required this.onExit,
+    required this.onTogglePlayPause,
+    required this.onSeekBackward,
+    required this.onSeekForward,
+    required this.onPrevEpisode,
+    required this.onNextEpisode,
+    required this.onOpenEpisodes,
+    required this.onOpenSpeed,
+    required this.onToggleDanmaku,
+  });
+
+  final String title;
+  final String episodeLabel;
+  final String sourceName;
+  final MediaKitPlayerController? controller;
+  final Duration? seekPreviewPosition;
+  final bool danmakuEnabled;
+  final double playbackSpeed;
+  final bool hasPrevEpisode;
+  final bool hasNextEpisode;
+  final bool canSelectEpisodes;
+  final FocusNode playPauseFocusNode;
+  final VoidCallback onExit;
+  final VoidCallback onTogglePlayPause;
+  final VoidCallback onSeekBackward;
+  final VoidCallback onSeekForward;
+  final VoidCallback onPrevEpisode;
+  final VoidCallback onNextEpisode;
+  final VoidCallback onOpenEpisodes;
+  final VoidCallback onOpenSpeed;
+  final VoidCallback onToggleDanmaku;
+
+  @override
+  Widget build(BuildContext context) {
+    final now = TimeOfDay.now();
+    final clockText =
+        '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+
+    return Column(
+      children: [
+        // Top Bar
+        Container(
+          padding: const EdgeInsets.fromLTRB(48, 28, 48, 24),
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [Color(0xD8040810), Color(0x00040810)],
+            ),
+          ),
+          child: Row(
+            children: [
+              TvActionButton(
+                label: '退出',
+                icon: AppVectorIcons.chevronLeft,
+                variant: TvButtonVariant.subtle,
+                height: 42,
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                onPressed: onExit,
+              ),
+              const SizedBox(width: 20),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      episodeLabel.isNotEmpty
+                          ? '$title · $episodeLabel'
+                          : title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 22,
+                        color: Colors.white,
+                      ),
+                    ),
+                    if (sourceName.isNotEmpty)
+                      Text(
+                        '线路：$sourceName',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          color: TvColors.textSecondary,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              Text(
+                clockText,
+                style: const TextStyle(
+                  fontSize: 18,
+                  color: TvColors.textPrimary,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const Spacer(),
+        // Bottom Controls & Progress Rail
+        Container(
+          padding: const EdgeInsets.fromLTRB(48, 28, 48, 30),
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.bottomCenter,
+              end: Alignment.topCenter,
+              colors: [Color(0xE8040810), Color(0x00040810)],
+            ),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (controller != null)
+                ValueListenableBuilder<MediaKitPlayerValue>(
+                  valueListenable: controller!,
+                  builder: (context, value, _) {
+                    final position = seekPreviewPosition ?? value.position;
+                    final duration = value.duration;
+                    final totalMs = duration.inMilliseconds;
+                    final playedFraction = totalMs > 0
+                        ? (position.inMilliseconds / totalMs).clamp(0.0, 1.0)
+                        : 0.0;
+                    final bufferedFraction = totalMs > 0
+                        ? (value.buffer.inMilliseconds / totalMs).clamp(
+                            0.0,
+                            1.0,
+                          )
+                        : 0.0;
+
+                    return Column(
+                      children: [
+                        Row(
+                          children: [
+                            Text(
+                              _formatTvClock(position),
+                              style: TextStyle(
+                                fontSize: 15,
+                                color: seekPreviewPosition != null
+                                    ? TvColors.primary
+                                    : Colors.white,
+                              ),
+                            ),
+                            const SizedBox(width: 14),
+                            Expanded(
+                              child: SizedBox(
+                                height: 14,
+                                child: LayoutBuilder(
+                                  builder: (context, barConstraints) {
+                                    final knobLeft =
+                                        (barConstraints.maxWidth *
+                                                    playedFraction -
+                                                7)
+                                            .clamp(
+                                              0.0,
+                                              (barConstraints.maxWidth - 14)
+                                                  .clamp(0.0, double.infinity),
+                                            );
+                                    return Stack(
+                                      alignment: Alignment.centerLeft,
+                                      children: [
+                                        SizedBox(
+                                          height: 5,
+                                          width: double.infinity,
+                                          child: ClipRRect(
+                                            borderRadius: BorderRadius.circular(
+                                              999,
+                                            ),
+                                            child: Stack(
+                                              fit: StackFit.expand,
+                                              children: [
+                                                const ColoredBox(
+                                                  color: Colors.white24,
+                                                ),
+                                                FractionallySizedBox(
+                                                  alignment:
+                                                      Alignment.centerLeft,
+                                                  widthFactor: bufferedFraction,
+                                                  child: const ColoredBox(
+                                                    color: Colors.white54,
+                                                  ),
+                                                ),
+                                                FractionallySizedBox(
+                                                  alignment:
+                                                      Alignment.centerLeft,
+                                                  widthFactor: playedFraction,
+                                                  child: const ColoredBox(
+                                                    color: TvColors.primary,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                        Positioned(
+                                          left: knobLeft,
+                                          child: Container(
+                                            width: 14,
+                                            height: 14,
+                                            decoration: BoxDecoration(
+                                              color: Colors.white,
+                                              shape: BoxShape.circle,
+                                              border: Border.all(
+                                                color: TvColors.primary,
+                                                width: 2.5,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    );
+                                  },
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 14),
+                            Text(
+                              _formatTvClock(duration),
+                              style: const TextStyle(
+                                fontSize: 15,
+                                color: TvColors.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 16),
+                        SizedBox(
+                          width: double.infinity,
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                TvActionButton(
+                                  label: value.isPlaying ? '暂停' : '播放',
+                                  focusNode: playPauseFocusNode,
+                                  variant: TvButtonVariant.primary,
+                                  height: 44,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 18,
+                                  ),
+                                  onPressed: onTogglePlayPause,
+                                ),
+                                const SizedBox(width: 10),
+                                TvActionButton(
+                                  label: '快退 10s',
+                                  variant: TvButtonVariant.subtle,
+                                  height: 44,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                  ),
+                                  onPressed: onSeekBackward,
+                                ),
+                                const SizedBox(width: 10),
+                                TvActionButton(
+                                  label: '快进 10s',
+                                  variant: TvButtonVariant.subtle,
+                                  height: 44,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                  ),
+                                  onPressed: onSeekForward,
+                                ),
+                                if (hasPrevEpisode) ...[
+                                  const SizedBox(width: 10),
+                                  TvActionButton(
+                                    label: '上一集',
+                                    variant: TvButtonVariant.subtle,
+                                    height: 44,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 14,
+                                    ),
+                                    onPressed: onPrevEpisode,
+                                  ),
+                                ],
+                                if (hasNextEpisode) ...[
+                                  const SizedBox(width: 10),
+                                  TvActionButton(
+                                    label: '下一集',
+                                    variant: TvButtonVariant.subtle,
+                                    height: 44,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 14,
+                                    ),
+                                    onPressed: onNextEpisode,
+                                  ),
+                                ],
+                                const SizedBox(width: 18),
+                                TvActionButton(
+                                  label: danmakuEnabled ? '弹幕 开' : '弹幕 关',
+                                  variant: danmakuEnabled
+                                      ? TvButtonVariant.secondary
+                                      : TvButtonVariant.subtle,
+                                  height: 44,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                  ),
+                                  onPressed: onToggleDanmaku,
+                                ),
+                                const SizedBox(width: 10),
+                                TvActionButton(
+                                  label: '${playbackSpeed}x 倍速',
+                                  variant: TvButtonVariant.subtle,
+                                  height: 44,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                  ),
+                                  onPressed: onOpenSpeed,
+                                ),
+                                if (canSelectEpisodes) ...[
+                                  const SizedBox(width: 10),
+                                  TvActionButton(
+                                    label: '选集 / 线路',
+                                    variant: TvButtonVariant.secondary,
+                                    height: 44,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 16,
+                                    ),
+                                    onPressed: onOpenEpisodes,
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              const SizedBox(height: 10),
+              const Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  '遥控器提示：左右键快进/快退 · 确认键暂停/播放 · 菜单键打开选集',
+                  style: TextStyle(fontSize: 12, color: TvColors.textMuted),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _TvPlayerSideDrawer extends StatelessWidget {
+  const _TvPlayerSideDrawer({
+    required this.tab,
+    required this.detail,
+    required this.activeSourceIndex,
+    required this.activeEpisodeIndex,
+    required this.previewSourceIndex,
+    required this.playbackSpeed,
+    required this.onClose,
+    required this.onSelectTab,
+    required this.onSelectPreviewSource,
+    required this.onSelectEpisode,
+    required this.onSelectSpeed,
+  });
+
+  final _TvPlayerDrawerTab tab;
+  final FrontendVideoDetail? detail;
+  final int activeSourceIndex;
+  final int activeEpisodeIndex;
+  final int previewSourceIndex;
+  final double playbackSpeed;
+  final VoidCallback onClose;
+  final ValueChanged<_TvPlayerDrawerTab> onSelectTab;
+  final ValueChanged<int> onSelectPreviewSource;
+  final void Function(int sourceIndex, int episodeIndex) onSelectEpisode;
+  final ValueChanged<double> onSelectSpeed;
+
+  @override
+  Widget build(BuildContext context) {
+    final sources = detail?.playSources ?? const [];
+    final safePreviewSource = sources.isEmpty
+        ? 0
+        : previewSourceIndex.clamp(0, sources.length - 1);
+    final episodes = sources.isEmpty
+        ? const []
+        : sources[safePreviewSource].episodes;
+
+    final drawerWidth = (MediaQuery.sizeOf(context).width * 0.44)
+        .clamp(320.0, 440.0)
+        .toDouble();
+
+    return FocusScope(
+      autofocus: true,
+      child: Container(
+        width: drawerWidth,
+        height: double.infinity,
+        decoration: const BoxDecoration(
+          color: TvColors.rail,
+          border: Border(left: BorderSide(color: TvColors.border)),
+        ),
+        padding: const EdgeInsets.fromLTRB(22, 22, 22, 20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                if (detail != null) ...[
+                  TvChoiceChip(
+                    label: '选集与线路',
+                    height: 38,
+                    selected: tab == _TvPlayerDrawerTab.episodes,
+                    onPressed: () => onSelectTab(_TvPlayerDrawerTab.episodes),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                TvChoiceChip(
+                  label: '倍速',
+                  height: 38,
+                  selected: tab == _TvPlayerDrawerTab.speed,
+                  onPressed: () => onSelectTab(_TvPlayerDrawerTab.speed),
+                ),
+                const Spacer(),
+                TvActionButton(
+                  label: '关闭',
+                  variant: TvButtonVariant.subtle,
+                  height: 38,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  onPressed: onClose,
+                ),
+              ],
+            ),
+            const SizedBox(height: 18),
+            if (tab == _TvPlayerDrawerTab.speed || detail == null) ...[
+              const Text(
+                '选择播放倍速',
+                style: TextStyle(fontSize: 17, color: TvColors.textPrimary),
+              ),
+              const SizedBox(height: 12),
+              Expanded(
+                child: ListView.separated(
+                  itemCount: _tvSpeedOptions.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 10),
+                  itemBuilder: (context, idx) {
+                    final speed = _tvSpeedOptions[idx];
+                    return SizedBox(
+                      width: double.infinity,
+                      child: TvChoiceChip(
+                        label: speed == 1.0 ? '1.0x（正常）' : '${speed}x',
+                        selected: playbackSpeed == speed,
+                        autofocus: playbackSpeed == speed,
+                        height: 44,
+                        onPressed: () => onSelectSpeed(speed),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ] else ...[
+              if (sources.length > 1) ...[
+                const Text(
+                  '切换线路',
+                  style: TextStyle(fontSize: 16, color: TvColors.textSecondary),
+                ),
+                const SizedBox(height: 10),
+                SizedBox(
+                  height: 42,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: sources.length,
+                    separatorBuilder: (_, _) => const SizedBox(width: 8),
+                    itemBuilder: (context, idx) {
+                      return TvChoiceChip(
+                        label: sources[idx].name,
+                        selected: idx == safePreviewSource,
+                        height: 38,
+                        onPressed: () => onSelectPreviewSource(idx),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(height: 18),
+              ],
+              Text(
+                '剧集列表（共 ${episodes.length} 集）',
+                style: const TextStyle(
+                  fontSize: 16,
+                  color: TvColors.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Expanded(
+                child: GridView.builder(
+                  itemCount: episodes.length,
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 3,
+                    mainAxisSpacing: 10,
+                    crossAxisSpacing: 10,
+                    mainAxisExtent: 44,
+                  ),
+                  itemBuilder: (context, epIdx) {
+                    final isCurrent =
+                        safePreviewSource == activeSourceIndex &&
+                        epIdx == activeEpisodeIndex;
+                    return TvChoiceChip(
+                      label: episodes[epIdx].label,
+                      selected: isCurrent,
+                      autofocus: isCurrent,
+                      height: 44,
+                      onPressed: () => onSelectEpisode(safePreviewSource, epIdx),
+                    );
+                  },
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                SvgPicture.string(
+                  BearsSVG.bearsVideoSVG,
+                  width: 24,
+                  height: 24,
+                  colorFilter: const ColorFilter.mode(
+                    TvColors.textMuted,
+                    BlendMode.srcIn,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                const Text(
+                  '按返回键关闭抽屉',
+                  style: TextStyle(fontSize: 13, color: TvColors.textMuted),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Lightweight 10-foot scrolling danmaku overlay for TV playback.
+class _TvDanmakuOverlay extends StatefulWidget {
+  const _TvDanmakuOverlay({required this.controller, required this.items});
+
+  final MediaKitPlayerController controller;
+  final List<DanmakuItem> items;
+
+  @override
+  State<_TvDanmakuOverlay> createState() => _TvDanmakuOverlayState();
+}
+
+class _TvDanmakuOverlayState extends State<_TvDanmakuOverlay>
+    with SingleTickerProviderStateMixin {
+  static const _durationSeconds = 18.0;
+  static const _laneHeight = 32.0;
+
+  late final AnimationController _clock;
+
+  @override
+  void initState() {
+    super.initState();
+    _clock = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 1),
+    );
+    widget.controller.addListener(_syncClock);
+    _syncClock();
+  }
+
+  @override
+  void didUpdateWidget(covariant _TvDanmakuOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.controller, oldWidget.controller)) {
+      oldWidget.controller.removeListener(_syncClock);
+      widget.controller.addListener(_syncClock);
+      _syncClock();
+    }
+  }
+
+  void _syncClock() {
+    if (widget.controller.value.isPlaying && widget.items.isNotEmpty) {
+      if (!_clock.isAnimating) _clock.repeat();
+    } else if (_clock.isAnimating) {
+      _clock.stop();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_syncClock);
+    _clock.dispose();
+    super.dispose();
+  }
+
+  Color _parseColor(String raw) {
+    final cleaned = raw.trim().replaceFirst('#', '');
+    final value = int.tryParse(cleaned, radix: 16);
+    if (value == null) return Colors.white;
+    return Color(cleaned.length <= 6 ? (0xFF000000 | value) : value);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.items.isEmpty) return const SizedBox.shrink();
+    return AnimatedBuilder(
+      animation: _clock,
+      builder: (context, _) {
+        final nowSeconds =
+            widget.controller.value.position.inMilliseconds / 1000.0;
+        final size = MediaQuery.sizeOf(context);
+        final active = <Widget>[];
+        var lane = 0;
+        for (final item in widget.items) {
+          final start = double.tryParse(item.vTime) ?? -1;
+          if (start < 0) continue;
+          final elapsed = nowSeconds - start;
+          if (elapsed < 0 || elapsed >= _durationSeconds) continue;
+          final progress = elapsed / _durationSeconds;
+          final left = size.width - progress * (size.width + 420);
+          final top = 36.0 + (lane % 6) * _laneHeight;
+          lane++;
+          active.add(
+            Positioned(
+              left: left,
+              top: top,
+              child: Text(
+                item.content,
+                maxLines: 1,
+                softWrap: false,
+                style: TextStyle(
+                  fontSize: 20,
+                  color: _parseColor(item.color).withValues(alpha: 0.9),
+                  shadows: const [
+                    Shadow(
+                      color: Colors.black87,
+                      blurRadius: 4,
+                      offset: Offset(1, 1),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+          if (active.length >= 24) break;
+        }
+        return Stack(children: active);
+      },
+    );
+  }
+}

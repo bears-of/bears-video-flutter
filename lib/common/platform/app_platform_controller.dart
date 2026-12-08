@@ -23,6 +23,6 @@ abstract interface class AppPlatformController {
 final appPlatformControllerProvider = Provider<AppPlatformController>((ref) {
   throw StateError(
     'AppPlatformController is not configured. '
-    'Build with lib/main_desktop.dart or lib/main_mobile.dart.',
+    'Build with lib/main_desktop.dart, lib/main_mobile.dart, or lib/main_tv.dart.',
   );
 });

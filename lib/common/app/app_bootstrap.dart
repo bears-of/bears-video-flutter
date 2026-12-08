@@ -14,6 +14,8 @@ import 'package:path_provider/path_provider.dart';
 Future<void> bootstrapApplication({
   required AppPlatformController platformController,
   required Widget rootShell,
+  ThemeData? theme,
+  Map<ShortcutActivator, Intent>? shortcuts,
 }) async {
   WidgetsFlutterBinding.ensureInitialized();
   await platformController.initialize();
@@ -31,21 +33,38 @@ Future<void> bootstrapApplication({
       overrides: [
         appPlatformControllerProvider.overrideWithValue(platformController),
       ],
-      child: BearsApp(rootShell: rootShell),
+      child: BearsApp(
+        rootShell: rootShell,
+        theme: theme,
+        shortcuts: shortcuts,
+      ),
     ),
   );
 }
 
 class BearsApp extends StatelessWidget {
-  const BearsApp({super.key, required this.rootShell});
+  const BearsApp({
+    super.key,
+    required this.rootShell,
+    this.theme,
+    this.shortcuts,
+  });
 
   final Widget rootShell;
+  final ThemeData? theme;
+  final Map<ShortcutActivator, Intent>? shortcuts;
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: kAppName,
-      theme: buildAppTheme(),
+      theme: theme ?? buildAppTheme(),
+      shortcuts: shortcuts == null
+          ? null
+          : <ShortcutActivator, Intent>{
+              ...WidgetsApp.defaultShortcuts,
+              ...shortcuts!,
+            },
       debugShowCheckedModeBanner: false,
       home: rootShell,
     );

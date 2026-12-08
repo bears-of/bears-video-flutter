@@ -20,8 +20,12 @@ void main() {
   final mobileEntry = File(
     '${lib.path}${Platform.pathSeparator}main_mobile.dart',
   );
+  final tvEntry = File(
+    '${lib.path}${Platform.pathSeparator}main_tv.dart',
+  );
   final desktopClosure = _dependencyClosure(desktopEntry, lib, errors);
   final mobileClosure = _dependencyClosure(mobileEntry, lib, errors);
+  final tvClosure = _dependencyClosure(tvEntry, lib, errors);
 
   _rejectPlatformDirectory(
     closure: desktopClosure,
@@ -31,10 +35,36 @@ void main() {
     errors: errors,
   );
   _rejectPlatformDirectory(
+    closure: desktopClosure,
+    forbiddenSegment: '${Platform.pathSeparator}tv${Platform.pathSeparator}',
+    label: 'desktop',
+    errors: errors,
+  );
+  _rejectPlatformDirectory(
     closure: mobileClosure,
     forbiddenSegment:
         '${Platform.pathSeparator}desktop${Platform.pathSeparator}',
     label: 'mobile',
+    errors: errors,
+  );
+  _rejectPlatformDirectory(
+    closure: mobileClosure,
+    forbiddenSegment: '${Platform.pathSeparator}tv${Platform.pathSeparator}',
+    label: 'mobile',
+    errors: errors,
+  );
+  _rejectPlatformDirectory(
+    closure: tvClosure,
+    forbiddenSegment:
+        '${Platform.pathSeparator}desktop${Platform.pathSeparator}',
+    label: 'tv',
+    errors: errors,
+  );
+  _rejectPlatformDirectory(
+    closure: tvClosure,
+    forbiddenSegment:
+        '${Platform.pathSeparator}mobile${Platform.pathSeparator}',
+    label: 'tv',
     errors: errors,
   );
 
@@ -48,7 +78,8 @@ void main() {
       if (entity is! File || !entity.path.endsWith('.dart')) continue;
       for (final dependency in _directDependencies(entity, lib, errors)) {
         if (_isInside(dependency, Directory('${lib.path}/desktop')) ||
-            _isInside(dependency, Directory('${lib.path}/mobile'))) {
+            _isInside(dependency, Directory('${lib.path}/mobile')) ||
+            _isInside(dependency, Directory('${lib.path}/tv'))) {
           errors.add(
             'Shared file ${_relative(entity, root)} imports platform file '
             '${_relative(dependency, root)}.',
@@ -68,7 +99,8 @@ void main() {
 
   stdout.writeln(
     'Platform imports OK. Desktop graph: ${desktopClosure.length} Dart files. '
-    'Mobile graph: ${mobileClosure.length} Dart files.',
+    'Mobile graph: ${mobileClosure.length} Dart files. '
+    'TV graph: ${tvClosure.length} Dart files.',
   );
 }
 
