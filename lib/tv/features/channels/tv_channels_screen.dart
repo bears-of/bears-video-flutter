@@ -189,22 +189,7 @@ class _TvChannelsScreenState extends ConsumerState<TvChannelsScreen> {
                   color: TvColors.textPrimary,
                 ),
               ),
-              if (activeFilterLabels.isNotEmpty) ...[
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Text(
-                    activeFilterLabels.join(' · '),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 14,
-                      color: TvColors.primary,
-                    ),
-                  ),
-                ),
-              ] else
-                const Spacer(),
-              const SizedBox(width: 12),
+              const SizedBox(width: 16),
               TvActionButton(
                 label: _filtersExpanded
                     ? '收起筛选'
@@ -223,6 +208,20 @@ class _TvChannelsScreenState extends ConsumerState<TvChannelsScreen> {
                   setState(() => _filtersExpanded = !_filtersExpanded);
                 },
               ),
+              if (activeFilterLabels.isNotEmpty) ...[
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Text(
+                    activeFilterLabels.join(' · '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      color: TvColors.primary,
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
         ),

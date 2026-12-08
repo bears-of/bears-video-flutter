@@ -273,4 +273,170 @@ void main() {
     expect(find.text('精选热播'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'TvRootShell excludes offstage pages from focus and focuses Home on ArrowDown',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            homeRecommendProvider.overrideWith(_FakeHomeRecommendNotifier.new),
+            searchHistoryRepositoryProvider.overrideWithValue(
+              _FakeSearchHistoryRepository(),
+            ),
+            episodeHistoryRepositoryProvider.overrideWithValue(
+              _FakeEpisodeHistoryRepository(),
+            ),
+            videoFavoriteRepositoryProvider.overrideWithValue(
+              _FakeFavoriteRepository(),
+            ),
+            episodeDownloadRepositoryProvider.overrideWithValue(
+              _FakeDownloadRepository(),
+            ),
+          ],
+          child: MaterialApp(
+            theme: buildTvTheme(),
+            shortcuts: {...WidgetsApp.defaultShortcuts, ...tvGlobalShortcuts},
+            home: const TvRootShell(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Move down from top bar ("推荐") into Home content.
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+
+      final primaryFocus = FocusManager.instance.primaryFocus;
+      expect(primaryFocus, isNotNull);
+      // Focused node must belong to the active Home scope, never a hidden tab.
+      expect(
+        primaryFocus!.ancestors.any(
+          (node) => node.debugLabel == 'tv-content-home',
+        ),
+        isTrue,
+      );
+      expect(
+        primaryFocus.ancestors.any(
+          (node) =>
+              node.debugLabel == 'tv-content-channels' ||
+              node.debugLabel == 'tv-content-search' ||
+              node.debugLabel == 'tv-content-history',
+        ),
+        isFalse,
+      );
+    },
+  );
+
+  testWidgets(
+    'Switching to Search and pressing ArrowDown focuses input then virtual keyboard',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final container = ProviderContainer(
+        overrides: [
+          homeRecommendProvider.overrideWith(_FakeHomeRecommendNotifier.new),
+          searchHistoryRepositoryProvider.overrideWithValue(
+            _FakeSearchHistoryRepository(),
+          ),
+          episodeHistoryRepositoryProvider.overrideWithValue(
+            _FakeEpisodeHistoryRepository(),
+          ),
+          videoFavoriteRepositoryProvider.overrideWithValue(
+            _FakeFavoriteRepository(),
+          ),
+          episodeDownloadRepositoryProvider.overrideWithValue(
+            _FakeDownloadRepository(),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: buildTvTheme(),
+            shortcuts: {...WidgetsApp.defaultShortcuts, ...tvGlobalShortcuts},
+            home: const TvRootShell(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Switch to 电影 channel via 1 ArrowRight step, press ArrowDown -> must focus
+      // a descendant inside tv-content-channels (never stuck on scope itself).
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pumpAndSettle();
+      expect(container.read(tvDestinationProvider), TvDestination.channels);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+      final channelFocus = FocusManager.instance.primaryFocus;
+      expect(channelFocus, isNotNull);
+      expect(channelFocus, isNot(isA<FocusScopeNode>()));
+      expect(
+        channelFocus!.ancestors.any(
+          (node) => node.debugLabel == 'tv-content-channels',
+        ),
+        isTrue,
+      );
+
+      // Press ArrowUp from top of Channels -> returns to active top bar tab (电影).
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pumpAndSettle();
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'tv-tab-channel_1');
+
+      // Continue to Search utility pill via 6 more ArrowRight steps.
+      for (var i = 0; i < 6; i++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pumpAndSettle();
+      }
+      expect(container.read(tvDestinationProvider), TvDestination.search);
+
+      // Press ArrowDown -> must focus the search TextField and show focused hint.
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'tv-search-ime');
+      expect(find.text('按确认键呼出输入法，按下键使用字母键盘'), findsOneWidget);
+
+      // Press ArrowDown again -> must escape TextField to virtual keyboard 'A'.
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'tv-search-key-A');
+
+      // Press ArrowUp -> returns to TextField, then ArrowUp -> returns to top bar.
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pumpAndSettle();
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'tv-search-ime');
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pumpAndSettle();
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'tv-util-search');
+
+      // Navigate back to Home (7 ArrowLeft steps) and verify Home is still focusable.
+      for (var i = 0; i < 7; i++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+        await tester.pumpAndSettle();
+      }
+      expect(container.read(tvDestinationProvider), TvDestination.home);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+      expect(
+        FocusManager.instance.primaryFocus?.ancestors.any(
+          (node) => node.debugLabel == 'tv-content-home',
+        ),
+        isTrue,
+      );
+    },
+  );
 }

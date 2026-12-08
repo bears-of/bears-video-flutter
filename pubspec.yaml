@@ -19,7 +19,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 version: 1.0.0+1
 
 environment:
-  sdk: ^3.12.2
+  sdk: ^3.8.0
 
 # Dependencies specify other packages that your package needs in order to work.
 # To automatically upgrade your package dependencies to the latest versions
@@ -34,42 +34,37 @@ dependencies:
   rust_lib_bears_video:
     path: rust_builder
   flutter_rust_bridge: 2.12.0
-  get_it: ^9.2.1
-  equatable: ^2.0.8
-  meta: ^1.18.0
-  media_kit: ^1.2.6 # Primary package.
-  media_kit_video: ^2.0.1 # For video rendering.
-  media_kit_libs_video: ^1.0.7 # Native video dependencies.
-  freezed_annotation: ^3.1.0
-  json_annotation: ^4.12.0
+  get_it: ">=8.0.0 <10.0.0"
+  equatable: ^2.0.7
+  meta: ^1.16.0
+  media_kit: ^1.1.11 # Primary package.
+  media_kit_video: ^1.2.5 # For video rendering.
+  media_kit_libs_video: ^1.0.5 # Native video dependencies.
+  freezed_annotation: ^3.0.0
+  json_annotation: ^4.9.0
   hooks_riverpod: ^2.6.1
-  flutter_hooks: ^0.21.3+1
-  battery_plus: ^7.1.0
-  screen_brightness: ^2.1.11
-  volume_controller: ^3.6.0
-  flutter_svg: ^2.3.0
+  flutter_hooks: ^0.21.2
+  battery_plus: ">=6.0.0 <8.0.0"
+  screen_brightness: ^2.0.0
+  volume_controller: ^3.0.0
+  flutter_svg: ^2.0.17
   cached_network_image: ^3.4.1
   expandable_text: ^2.3.0
   path: ^1.9.1
   path_provider: ^2.1.5
-  internet_connection_checker_plus: ^3.1.1
-  wakelock_plus: ^1.6.1
-  window_manager: ^0.5.2
+  internet_connection_checker_plus: ">=2.7.0 <4.0.0"
+  wakelock_plus: ^1.2.10
+  window_manager: ">=0.4.3 <0.6.0"
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-  # The "flutter_lints" package below contains a set of recommended lints to
-  # encourage good coding practices. The lint set provided by the package is
-  # activated in the `analysis_options.yaml` file located at the root of your
-  # package. See that file for information about deactivating specific lint
-  # rules and activating additional ones.
-  flutter_lints: ^6.0.0
+  flutter_lints: ^5.0.0
   integration_test:
     sdk: flutter
-  json_serializable: ^6.14.0
-  freezed: ^3.2.5
-  build_runner: ^2.15.0
+  json_serializable: ^6.9.0
+  freezed: ^3.0.0
+  build_runner: ^2.4.15
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec
