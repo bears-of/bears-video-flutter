@@ -1,24 +1,117 @@
-name: Release
+name: Release Android 5.0+ TV
 
 on:
   push:
     tags:
-      - "v*"
+      - "v*-android5*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional, defaults to v<pubspec.yaml version>-android5, e.g. v1.0.1-android5)"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-android5-${{ github.ref }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
-  FLUTTER_CHANNEL: stable
+  FLUTTER_VERSION: "3.32.8"
 
 jobs:
-  android:
-    name: Android APKs
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      version: ${{ steps.meta.outputs.version }}
+      numeric_version: ${{ steps.meta.outputs.numeric_version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version and tag
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          pubspec_line="$(sed -n 's/^version:[[:space:]]*//p' pubspec.yaml | head -n 1 | tr -d '\r')"
+          app_version="${pubspec_line%%+*}"
+          build_number="1"
+          if [[ "$pubspec_line" == *"+"* ]]; then
+            build_number="${pubspec_line#*+}"
+          fi
+
+          if [[ -z "$app_version" ]]; then
+            echo "Could not parse version from pubspec.yaml." >&2
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            tag_name="$GITHUB_REF_NAME"
+            version="${tag_name#v}"
+            numeric_version="${version%%-*}"
+            if [[ "$numeric_version" != "$app_version" ]]; then
+              echo "Tag base version ($numeric_version from $tag_name) must match pubspec.yaml version ($app_version)." >&2
+              exit 1
+            fi
+            prerelease="false"
+          else
+            if [[ -n "$INPUT_TAG" ]]; then
+              tag_name="$INPUT_TAG"
+              if [[ "$tag_name" != v* ]]; then
+                tag_name="v$tag_name"
+              fi
+              version="${tag_name#v}"
+              numeric_version="${version%%-*}"
+            else
+              tag_name="v${app_version}-android5"
+              version="${app_version}-android5"
+              numeric_version="$app_version"
+            fi
+
+            if [[ ! "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Release tag ($tag_name) must match vMAJOR.MINOR.PATCH[-suffix] (e.g. v1.0.1-android5)." >&2
+              exit 1
+            fi
+
+            if [[ "$INPUT_PRERELEASE" == "true" ]]; then
+              prerelease="true"
+            else
+              prerelease="false"
+            fi
+          fi
+
+          {
+            echo "tag_name=$tag_name"
+            echo "version=$version"
+            echo "numeric_version=$numeric_version"
+            echo "build_number=$build_number"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release tag: $tag_name (version=$version, numeric=$numeric_version+$build_number, prerelease=$prerelease)"
+
+  android-tv-android5:
+    name: Android 5.0+ TV APKs
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -32,138 +125,67 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Flutter
+      - name: Accept Android SDK licenses
+        shell: bash
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+
+      - name: Set up Flutter 3.32.8
         uses: subosito/flutter-action@v2
         with:
-          channel: ${{ env.FLUTTER_CHANNEL }}
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
 
       - name: Cache Rust build files
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+          prefix-key: v0-rust-android5-tv
 
       - name: Install Flutter dependencies
         run: flutter pub get
 
-      - name: Check release version
-        id: version
-        shell: bash
-        run: |
-          app_version="$(sed -n 's/^version: \([^+]*\).*/\1/p' pubspec.yaml)"
-          tag_version="${GITHUB_REF_NAME#v}"
-          if [[ -z "$app_version" || "$tag_version" != "$app_version" ]]; then
-            echo "Tag version ($tag_version) must match pubspec.yaml version ($app_version)." >&2
-            exit 1
-          fi
-          echo "value=$app_version" >> "$GITHUB_OUTPUT"
-
       - name: Check platform imports
         run: dart run tool/check_platform_imports.dart
 
-      - name: Build per-ABI APKs
-        run: flutter build apk --release --split-per-abi --target lib/main_mobile.dart
+      - name: Run Flutter tests
+        run: flutter test
 
-      - name: Stage Android release files
+      - name: Build Android 5.0+ TV APKs
+        run: >-
+          flutter build apk --release --split-per-abi
+          --target-platform android-arm,android-arm64
+          --target lib/main_tv.dart
+          --build-name="${{ needs.prepare.outputs.numeric_version }}"
+          --build-number="${{ needs.prepare.outputs.build_number }}"
+
+      - name: Stage Android 5.0+ TV APKs
         shell: bash
         run: |
-          mkdir -p dist/android
-          version="${{ steps.version.outputs.value }}"
-          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "dist/android/BearsVideo-${version}-android-armeabi-v7a.apk"
-          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/android/BearsVideo-${version}-android-arm64-v8a.apk"
-          cp build/app/outputs/flutter-apk/app-x86_64-release.apk "dist/android/BearsVideo-${version}-android-x86_64.apk"
+          set -euo pipefail
+          mkdir -p dist/android5-tv
+          version="${{ needs.prepare.outputs.version }}"
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "dist/android5-tv/BearsVideo-${version}-tv-armeabi-v7a.apk"
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/android5-tv/BearsVideo-${version}-tv-arm64-v8a.apk"
 
-      - name: Upload Android release files
+      - name: Upload Android 5.0+ TV release files
         uses: actions/upload-artifact@v4
         with:
-          name: release-android
-          path: dist/android/*.apk
-          if-no-files-found: error
-          retention-days: 7
-
-  windows:
-    name: Windows NSIS installer
-    runs-on: windows-latest
-    timeout-minutes: 60
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: ${{ env.FLUTTER_CHANNEL }}
-          cache: true
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build files
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-
-      - name: Install Flutter dependencies
-        run: flutter pub get
-
-      - name: Check release version
-        id: version
-        shell: pwsh
-        run: |
-          $versionLine = Select-String -Path pubspec.yaml -Pattern '^version:\s*([^+\s]+)'
-          if (-not $versionLine) {
-            throw 'Could not read the version from pubspec.yaml.'
-          }
-          $appVersion = $versionLine.Matches[0].Groups[1].Value
-          $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
-          if ($tagVersion -ne $appVersion) {
-            throw "Tag version ($tagVersion) must match pubspec.yaml version ($appVersion)."
-          }
-          "value=$appVersion" >> $env:GITHUB_OUTPUT
-
-      - name: Check platform imports
-        run: dart run tool/check_platform_imports.dart
-
-      - name: Build Windows app
-        run: flutter build windows --release --target lib/main_desktop.dart
-
-      - name: Install NSIS
-        shell: pwsh
-        run: |
-          if (-not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) {
-            choco install nsis --yes --no-progress
-          }
-
-      - name: Build NSIS installer
-        shell: pwsh
-        run: |
-          $version = '${{ steps.version.outputs.value }}'
-          $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe'
-          $installerScript = (Resolve-Path 'installer\bears_video.nsi').Path
-          & $makensis "/DAPP_VERSION=$version" "/DAPP_VERSION_NUMERIC=$version.0" $installerScript
-          if ($LASTEXITCODE -ne 0) {
-            throw "makensis failed with exit code $LASTEXITCODE."
-          }
-          New-Item -ItemType Directory -Force -Path dist\windows | Out-Null
-          Move-Item "installer\BearsVideo-$version-windows-x64-setup.exe" dist\windows\
-
-      - name: Upload Windows release file
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-windows
-          path: dist/windows/*.exe
+          name: release-android5-tv
+          path: dist/android5-tv/*.apk
           if-no-files-found: error
           retention-days: 7
 
   release:
     name: Publish GitHub Release
     needs:
-      - android
-      - windows
+      - prepare
+      - android-tv-android5
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -176,9 +198,22 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum BearsVideo-* > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.prepare.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
+          name: Bears Video ${{ needs.prepare.outputs.tag_name }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           files: release-assets/*
           fail_on_unmatched_files: true
           generate_release_notes: true
