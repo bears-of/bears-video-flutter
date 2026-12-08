@@ -5,6 +5,7 @@ import 'package:bears_video/common/platform/app_platform_controller.dart';
 import 'package:bears_video/common/widgets/app_vector_icon.dart';
 import 'package:bears_video/core/services/episode_download_repository.dart';
 import 'package:bears_video/core/services/episode_history_repository.dart';
+import 'package:bears_video/core/services/m3u8_ad_sanitizer.dart';
 import 'package:bears_video/features/player/media_kit_player_controller.dart';
 import 'package:bears_video/features/player/video_detail_providers.dart';
 import 'package:bears_video/features/svg/bears_svg.dart';
@@ -70,6 +71,15 @@ class _TvFullScreenPlayerPageState
   Duration _bufferingStartPosition = Duration.zero;
   Object? _loadError;
   bool _completedTriggered = false;
+  Duration? _pendingResumeTarget;
+  DateTime? _resumeWatchdogUntil;
+  DateTime? _lastResumeSeekAt;
+  bool _resumeToastShown = false;
+  Duration _lastStablePosition = Duration.zero;
+  DateTime? _lastManualSeekAt;
+  DateTime? _lastUnexpectedResetRecoveryAt;
+  Duration? _lastResetOriginPosition;
+  int _consecutiveSameSpotResets = 0;
 
   bool _hudVisible = true;
   bool _controlsFocusActive = false;
@@ -233,6 +243,15 @@ class _TvFullScreenPlayerPageState
     if (_loadedSignature == signature && _controller != null) return;
     _loadedSignature = signature;
     _completedTriggered = false;
+    _pendingResumeTarget = null;
+    _resumeWatchdogUntil = null;
+    _lastResumeSeekAt = null;
+    _resumeToastShown = false;
+    _lastStablePosition = Duration.zero;
+    _lastManualSeekAt = null;
+    _lastUnexpectedResetRecoveryAt = null;
+    _lastResetOriginPosition = null;
+    _consecutiveSameSpotResets = 0;
 
     final previous = _controller;
     _controller = null;
@@ -251,11 +270,57 @@ class _TvFullScreenPlayerPageState
       _loadError = null;
     });
 
+    // Android TV playback pipeline:
+    // Use `vo=gpu` for smooth frame pacing (avoids `vo=mediacodec_embed`
+    // single-slot SurfaceTexture micro-stutter at 1x) while preferring zero-copy
+    // `hwdec=mediacodec` (with automatic fallback to `mediacodec-copy`) and a
+    // lightweight OpenGL ES 2.0 shader profile for Mali-450 TV GPUs.
+    final tvVideoConfig = Platform.isAndroid
+        ? const VideoControllerConfiguration(
+            vo: 'gpu',
+            hwdec: 'mediacodec,mediacodec-copy',
+          )
+        : const VideoControllerConfiguration();
+    final tvMpvProperties = Platform.isAndroid
+        ? const <String, String>{
+            'profile': 'fast',
+            'video-sync': 'audio',
+            'scale': 'bilinear',
+            'cscale': 'bilinear',
+            'dscale': 'bilinear',
+            'dither': 'no',
+            'cache': 'yes',
+            'cache-secs': '45',
+            'demuxer-max-bytes': '25165824',
+            'demuxer-max-back-bytes': '8388608',
+          }
+        : const <String, String>{};
+
+    var effectiveUrl = playbackData.url;
+    var removedAdSegments = 0;
+    var removedAdSeconds = 0.0;
+    if (!playbackData.isLocal) {
+      final prepared = await LocalM3u8Proxy.instance.preparePlaybackUrl(
+        playbackData.url,
+        headers: playbackData.headers,
+      );
+      if (!mounted || _loadedSignature != signature) return;
+      effectiveUrl = prepared.url;
+      removedAdSegments = prepared.removedSegments;
+      removedAdSeconds = prepared.removedDurationSeconds;
+    }
+
     final nextController = playbackData.isLocal
-        ? MediaKitPlayerController.file(File(playbackData.url))
+        ? MediaKitPlayerController.file(
+            File(effectiveUrl),
+            videoControllerConfiguration: tvVideoConfig,
+            mpvProperties: tvMpvProperties,
+          )
         : MediaKitPlayerController.network(
-            playbackData.url,
+            effectiveUrl,
             httpHeaders: playbackData.headers,
+            videoControllerConfiguration: tvVideoConfig,
+            mpvProperties: tvMpvProperties,
           );
 
     try {
@@ -270,7 +335,10 @@ class _TvFullScreenPlayerPageState
         await nextController.setPlaybackSpeed(speed);
       }
 
-      // Restore resume position from local watch history when matching episode.
+      // Look up saved watch progress BEFORE attaching the controller so we can
+      // apply resume after the stream duration & Android video surface are ready
+      // (media_kit_video's Android widListener calls seek(Duration.zero) once
+      // the surface attaches, which would otherwise wipe an early seek!).
       final selection = ref.read(episodeSelectionProvider(widget.videoId));
       if (widget.overrideLocalRecord == null) {
         final history = await ref
@@ -280,15 +348,10 @@ class _TvFullScreenPlayerPageState
             history.sourceIndex == selection.sourceIndex &&
             history.episodeIndex == selection.episodeIndex &&
             history.watchedPositionMs > 5000) {
-          final total = nextController.value.duration.inMilliseconds;
+          final savedTotal = history.totalDurationMs;
           final resumeMs = history.watchedPositionMs;
-          if (total <= 0 || resumeMs < total - 15000) {
-            await nextController.seekTo(Duration(milliseconds: resumeMs));
-            if (mounted) {
-              _showToast(
-                '已续播至 ${_formatTvClock(Duration(milliseconds: resumeMs))}',
-              );
-            }
+          if (savedTotal <= 0 || resumeMs < savedTotal - 15000) {
+            _pendingResumeTarget = Duration(milliseconds: resumeMs);
           }
         }
         final detail = ref
@@ -320,6 +383,11 @@ class _TvFullScreenPlayerPageState
           _rawBuffering = buffering;
           _bufferingStartPosition = nextController.value.position;
         });
+        _maybeApplyPendingResume(nextController);
+        if (removedAdSegments > 0 && !_resumeToastShown) {
+          final sec = removedAdSeconds.round();
+          _showToast(sec > 0 ? '已自动过滤 ${sec}s 贴片广告' : '已自动过滤贴片广告');
+        }
         _scheduleHudAutoHide();
       }
     } catch (error) {
@@ -336,11 +404,124 @@ class _TvFullScreenPlayerPageState
     }
   }
 
+  void _maybeApplyPendingResume(MediaKitPlayerController controller) {
+    final target = _pendingResumeTarget;
+    if (target == null || !mounted || _disposed || controller != _controller) {
+      return;
+    }
+    final val = controller.value;
+    if (!val.isInitialized || val.duration <= Duration.zero) return;
+
+    if (val.duration > const Duration(seconds: 20) &&
+        target >= val.duration - const Duration(seconds: 15)) {
+      _pendingResumeTarget = null;
+      _resumeWatchdogUntil = null;
+      return;
+    }
+
+    final now = DateTime.now();
+    final alreadyAtTarget = val.position >= target - const Duration(seconds: 3);
+    if (alreadyAtTarget) {
+      if (_resumeWatchdogUntil != null && now.isAfter(_resumeWatchdogUntil!)) {
+        _pendingResumeTarget = null;
+        _resumeWatchdogUntil = null;
+      }
+      return;
+    }
+
+    if (_lastResumeSeekAt != null &&
+        now.difference(_lastResumeSeekAt!) < const Duration(milliseconds: 450)) {
+      return;
+    }
+
+    _resumeWatchdogUntil ??= now.add(const Duration(seconds: 4));
+    if (now.isAfter(_resumeWatchdogUntil!)) {
+      _pendingResumeTarget = null;
+      _resumeWatchdogUntil = null;
+      return;
+    }
+
+    _lastResumeSeekAt = now;
+    unawaited(controller.seekTo(target));
+    if (!_resumeToastShown && mounted) {
+      _resumeToastShown = true;
+      _showToast('已续播至 ${_formatTvClock(target)}');
+    }
+  }
+
   void _onPlayerValueChanged() {
     final controller = _controller;
     if (controller == null || !mounted || _disposed) return;
     final val = controller.value;
     unawaited(_platformController.setPlaybackActive(val.isPlaying));
+    _maybeApplyPendingResume(controller);
+
+    // Guard against mid-playback unexpected reset to 00:00 caused by
+    // media_kit_video's Android widListener calling seek(Duration.zero) when
+    // an HLS stream changes video resolution mid-episode.
+    if (val.isInitialized &&
+        _pendingResumeTarget == null &&
+        _seekPreviewPosition == null) {
+      final now = DateTime.now();
+      final recentlyManualSeeked =
+          _lastManualSeekAt != null &&
+          now.difference(_lastManualSeekAt!) < const Duration(seconds: 2);
+      final recentlyRecovered =
+          _lastUnexpectedResetRecoveryAt != null &&
+          now.difference(_lastUnexpectedResetRecoveryAt!) <
+              const Duration(milliseconds: 1500);
+      final nearEnd =
+          val.duration > const Duration(seconds: 20) &&
+          _lastStablePosition >= val.duration - const Duration(seconds: 10);
+
+      if (_lastStablePosition >= const Duration(seconds: 15) &&
+          val.position < const Duration(seconds: 3) &&
+          !recentlyManualSeeked &&
+          !recentlyRecovered &&
+          !nearEnd) {
+        final sameSpot =
+            _lastResetOriginPosition != null &&
+            (_lastStablePosition - _lastResetOriginPosition!).abs() <
+                const Duration(seconds: 20);
+        if (sameSpot) {
+          _consecutiveSameSpotResets++;
+        } else {
+          _lastResetOriginPosition = _lastStablePosition;
+          _consecutiveSameSpotResets = 1;
+        }
+
+        if (_consecutiveSameSpotResets <= 3) {
+          // On repeated reset at the exact same spot (unstripped ad segment
+          // causing a resolution switch -> media_kit seek(0)), jump forward
+          // past the offending ad block instead of looping back into it!
+          final skipForward = _consecutiveSameSpotResets == 1
+              ? Duration.zero
+              : Duration(seconds: 20 * (_consecutiveSameSpotResets - 1));
+          final rawTarget = _lastStablePosition + skipForward;
+          final maxTarget = val.duration > const Duration(seconds: 10)
+              ? val.duration - const Duration(seconds: 5)
+              : val.duration;
+          final target = rawTarget > maxTarget ? maxTarget : rawTarget;
+          _lastUnexpectedResetRecoveryAt = now;
+          _lastStablePosition = target;
+          unawaited(controller.seekTo(target));
+          if (skipForward > Duration.zero && mounted) {
+            _showToast('已跳过异常广告片段');
+          }
+        }
+      } else if (val.isPlaying &&
+          !val.isBuffering &&
+          val.position >= const Duration(seconds: 12) &&
+          !recentlyRecovered) {
+        _lastStablePosition = val.position;
+        if (_lastResetOriginPosition != null &&
+            (val.position - _lastResetOriginPosition!).abs() >=
+                const Duration(seconds: 30)) {
+          _lastResetOriginPosition = null;
+          _consecutiveSameSpotResets = 0;
+        }
+      }
+    }
 
     var nextBuffering = _isBuffering;
     if (!val.isBuffering) {
@@ -385,6 +566,20 @@ class _TvFullScreenPlayerPageState
     if (widget.overrideLocalRecord != null) return;
     final val = controller.value;
     if (!val.isInitialized || val.duration <= Duration.zero) return;
+    final pendingResume = _pendingResumeTarget;
+    if (pendingResume != null &&
+        val.position < pendingResume - const Duration(seconds: 3)) {
+      // Do not overwrite saved watch progress with 00:00 while resume is settling.
+      return;
+    }
+    if (_lastStablePosition >= const Duration(seconds: 15) &&
+        val.position < const Duration(seconds: 3) &&
+        (_lastManualSeekAt == null ||
+            DateTime.now().difference(_lastManualSeekAt!) >
+                const Duration(seconds: 3))) {
+      // Do not overwrite saved progress during an unexpected surface-reset glitch.
+      return;
+    }
     final selection = mounted && !_disposed
         ? ref.read(episodeSelectionProvider(widget.videoId))
         : _lastSelection;
@@ -417,6 +612,11 @@ class _TvFullScreenPlayerPageState
     if (controller == null || !controller.value.isInitialized) return;
     final duration = controller.value.duration;
     if (duration <= Duration.zero) return;
+    _pendingResumeTarget = null;
+    _resumeWatchdogUntil = null;
+    _lastManualSeekAt = DateTime.now();
+    _lastResetOriginPosition = null;
+    _consecutiveSameSpotResets = 0;
 
     final base = _seekPreviewPosition ?? controller.value.position;
     final targetMs = (base + delta).inMilliseconds.clamp(
@@ -424,6 +624,7 @@ class _TvFullScreenPlayerPageState
       duration.inMilliseconds,
     );
     final target = Duration(milliseconds: targetMs);
+    _lastStablePosition = target;
 
     setState(() {
       _seekPreviewPosition = target;
@@ -624,21 +825,27 @@ class _TvFullScreenPlayerPageState
 
     AsyncValue<VideoPlaybackData>? playbackAsync;
     if (widget.overrideLocalRecord == null) {
-      final resolvedPlayback = ref.watch(
-        specifiedVideoUrlProvider(widget.videoId),
-      );
-      playbackAsync = resolvedPlayback;
-      resolvedPlayback.whenData((playbackData) {
-        final sig =
-            '${widget.videoId}:${selection.sourceIndex}:${selection.episodeIndex}:${playbackData.url}';
-        if (_loadedSignature != sig) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) {
-              unawaited(_openMedia(signature: sig, playbackData: playbackData));
-            }
-          });
-        }
-      });
+      if (selection.historyRestored) {
+        final resolvedPlayback = ref.watch(
+          specifiedVideoUrlProvider(widget.videoId),
+        );
+        playbackAsync = resolvedPlayback;
+        resolvedPlayback.whenData((playbackData) {
+          final sig =
+              '${widget.videoId}:${selection.sourceIndex}:${selection.episodeIndex}:${playbackData.url}';
+          if (_loadedSignature != sig) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) {
+                unawaited(
+                  _openMedia(signature: sig, playbackData: playbackData),
+                );
+              }
+            });
+          }
+        });
+      } else {
+        playbackAsync = const AsyncValue.loading();
+      }
     }
 
     final danmakuAsync = widget.overrideLocalRecord != null
