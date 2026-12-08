@@ -9,6 +9,7 @@ import 'package:bears_video/tv/features/shell/tv_shell_providers.dart';
 import 'package:bears_video/tv/theme/tv_theme.dart';
 import 'package:bears_video/tv/widgets/tv_focusable.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 const _tvKeyboardKeys = <String>[
@@ -35,7 +36,11 @@ class TvSearchScreen extends ConsumerStatefulWidget {
 
 class _TvSearchScreenState extends ConsumerState<TvSearchScreen> {
   final TextEditingController _inputController = TextEditingController();
-  final FocusNode _textFieldFocusNode = FocusNode(debugLabel: 'tv-search-ime');
+  late final FocusNode _textFieldFocusNode;
+  final FocusNode _searchButtonFocusNode = FocusNode(
+    debugLabel: 'tv-search-submit',
+  );
+  final FocusNode _firstKeyFocusNode = FocusNode(debugLabel: 'tv-search-key-A');
 
   List<String> _history = const [];
   List<SearchVodItem> _results = const [];
@@ -50,14 +55,53 @@ class _TvSearchScreenState extends ConsumerState<TvSearchScreen> {
   @override
   void initState() {
     super.initState();
+    _textFieldFocusNode = FocusNode(
+      debugLabel: 'tv-search-ime',
+      onKeyEvent: _handleInputKeyEvent,
+    )..addListener(_onInputFocusChanged);
     unawaited(_loadHistory());
   }
 
   @override
   void dispose() {
+    _textFieldFocusNode
+      ..removeListener(_onInputFocusChanged)
+      ..dispose();
+    _searchButtonFocusNode.dispose();
+    _firstKeyFocusNode.dispose();
     _inputController.dispose();
-    _textFieldFocusNode.dispose();
     super.dispose();
+  }
+
+  void _onInputFocusChanged() {
+    if (mounted) setState(() {});
+  }
+
+  KeyEventResult _handleInputKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowDown) {
+      if (_searchButtonFocusNode.canRequestFocus) {
+        _searchButtonFocusNode.requestFocus();
+      } else {
+        _firstKeyFocusNode.requestFocus();
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowUp) {
+      widget.onRequestRailFocus();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.select ||
+        key == LogicalKeyboardKey.gameButtonA) {
+      if (_inputController.text.trim().isNotEmpty) {
+        _submitSearch();
+      } else {
+        unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
+      }
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
   }
 
   Future<void> _loadHistory() async {
@@ -232,20 +276,34 @@ class _TvSearchScreenState extends ConsumerState<TvSearchScreen> {
                     style: TextStyle(fontSize: 28, color: TvColors.textPrimary),
                   ),
                   const SizedBox(height: 16),
-                  Container(
+                  AnimatedContainer(
+                    duration: MediaQuery.disableAnimationsOf(context)
+                        ? Duration.zero
+                        : const Duration(milliseconds: 150),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 14,
                       vertical: 4,
                     ),
                     decoration: BoxDecoration(
-                      color: TvColors.surface,
+                      color: _textFieldFocusNode.hasFocus
+                          ? TvColors.surfaceElevated
+                          : TvColors.surface,
                       borderRadius: BorderRadius.circular(10),
                       border: Border.all(
                         color: _textFieldFocusNode.hasFocus
                             ? TvColors.focus
                             : TvColors.border,
-                        width: _textFieldFocusNode.hasFocus ? 2 : 1,
+                        width: _textFieldFocusNode.hasFocus ? 2.5 : 1,
                       ),
+                      boxShadow: _textFieldFocusNode.hasFocus
+                          ? const [
+                              BoxShadow(
+                                color: Color(0x6605060A),
+                                blurRadius: 18,
+                                offset: Offset(0, 8),
+                              ),
+                            ]
+                          : null,
                     ),
                     child: TextField(
                       controller: _inputController,
@@ -255,22 +313,28 @@ class _TvSearchScreenState extends ConsumerState<TvSearchScreen> {
                         fontSize: 17,
                         color: TvColors.textPrimary,
                       ),
-                      decoration: const InputDecoration(
+                      decoration: InputDecoration(
                         border: InputBorder.none,
-                        hintText: '输入拼音首字母、片名或遥控语音输入',
+                        hintText: _textFieldFocusNode.hasFocus
+                            ? '按确认键呼出输入法，按下键使用字母键盘'
+                            : '输入拼音首字母、片名或遥控语音输入',
                         hintStyle: TextStyle(
                           fontSize: 14,
-                          color: TvColors.textMuted,
+                          color: _textFieldFocusNode.hasFocus
+                              ? TvColors.textSecondary
+                              : TvColors.textMuted,
                         ),
                         prefixIcon: Padding(
-                          padding: EdgeInsets.only(right: 8),
+                          padding: const EdgeInsets.only(right: 8),
                           child: AppVectorIcon(
                             AppVectorIcons.search,
                             size: 20,
-                            color: TvColors.textSecondary,
+                            color: _textFieldFocusNode.hasFocus
+                                ? TvColors.primary
+                                : TvColors.textSecondary,
                           ),
                         ),
-                        prefixIconConstraints: BoxConstraints(
+                        prefixIconConstraints: const BoxConstraints(
                           minWidth: 32,
                           minHeight: 32,
                         ),
@@ -284,6 +348,7 @@ class _TvSearchScreenState extends ConsumerState<TvSearchScreen> {
                     children: [
                       Expanded(
                         child: TvActionButton(
+                          focusNode: _searchButtonFocusNode,
                           label: '搜索',
                           icon: AppVectorIcons.search,
                           variant: TvButtonVariant.primary,
@@ -333,6 +398,7 @@ class _TvSearchScreenState extends ConsumerState<TvSearchScreen> {
                     itemBuilder: (context, index) {
                       final keyLabel = _tvKeyboardKeys[index];
                       return TvFocusable(
+                        focusNode: index == 0 ? _firstKeyFocusNode : null,
                         semanticLabel: '输入 $keyLabel',
                         scaleOnFocus: 1.08,
                         borderRadius: BorderRadius.circular(8),

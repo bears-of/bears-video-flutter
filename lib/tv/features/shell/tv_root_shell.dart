@@ -100,9 +100,7 @@ class _TvRootShellState extends ConsumerState<TvRootShell> {
   final FocusScopeNode _topBarScopeNode = FocusScopeNode(
     debugLabel: 'tv-topbar',
   );
-  final FocusScopeNode _contentScopeNode = FocusScopeNode(
-    debugLabel: 'tv-content',
-  );
+  late final Map<TvDestination, FocusScopeNode> _destinationScopeNodes;
   late final Map<String, FocusNode> _tabFocusNodes;
   late final Map<TvDestination, FocusNode> _utilityFocusNodes;
   bool _topBarFocused = false;
@@ -113,6 +111,13 @@ class _TvRootShellState extends ConsumerState<TvRootShell> {
   @override
   void initState() {
     super.initState();
+    _destinationScopeNodes = {
+      for (final destination in TvDestination.values)
+        destination: FocusScopeNode(
+          debugLabel: 'tv-content-${destination.name}',
+          onKeyEvent: _handleContentScopeKeyEvent,
+        ),
+    };
     _tabFocusNodes = {
       for (final tab in _tvTopTabs)
         tab.id: FocusNode(debugLabel: 'tv-tab-${tab.id}'),
@@ -131,6 +136,9 @@ class _TvRootShellState extends ConsumerState<TvRootShell> {
   @override
   void dispose() {
     _clockTimer?.cancel();
+    for (final node in _destinationScopeNodes.values) {
+      node.dispose();
+    }
     for (final node in _tabFocusNodes.values) {
       node.dispose();
     }
@@ -138,7 +146,6 @@ class _TvRootShellState extends ConsumerState<TvRootShell> {
       node.dispose();
     }
     _topBarScopeNode.dispose();
-    _contentScopeNode.dispose();
     super.dispose();
   }
 
@@ -160,8 +167,59 @@ class _TvRootShellState extends ConsumerState<TvRootShell> {
     }
   }
 
+  FocusNode? _findFirstFocusable(FocusScopeNode scope) {
+    for (final node in scope.traversalDescendants) {
+      if (node is! FocusScopeNode &&
+          node.canRequestFocus &&
+          !node.skipTraversal) {
+        return node;
+      }
+    }
+    return null;
+  }
+
+  KeyEventResult _handleContentScopeKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    final primary = FocusManager.instance.primaryFocus;
+    if (key == LogicalKeyboardKey.arrowUp) {
+      if (primary == null || primary == node) {
+        _focusTopBar();
+        return KeyEventResult.handled;
+      }
+      if (primary.focusInDirection(TraversalDirection.up)) {
+        return KeyEventResult.handled;
+      }
+      _focusTopBar();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowDown &&
+        primary == node &&
+        node is FocusScopeNode) {
+      final first = _findFirstFocusable(node);
+      if (first != null) {
+        first.requestFocus();
+        return KeyEventResult.handled;
+      }
+    }
+    return KeyEventResult.ignored;
+  }
+
   void _focusContent() {
-    _contentScopeNode.requestFocus();
+    final destination = ref.read(tvDestinationProvider);
+    final scope = _destinationScopeNodes[destination];
+    if (scope == null) return;
+
+    final immediate = _findFirstFocusable(scope);
+    if (immediate != null) {
+      immediate.requestFocus();
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (ref.read(tvDestinationProvider) != destination) return;
+      _findFirstFocusable(scope)?.requestFocus();
+    });
   }
 
   void _selectTopTab(_TvTopTabEntry tab) {
@@ -306,12 +364,10 @@ class _TvRootShellState extends ConsumerState<TvRootShell> {
               ),
             ),
             Expanded(
-              child: FocusScope(
-                node: _contentScopeNode,
-                child: _TvDestinationContent(
-                  destination: currentDestination,
-                  onRequestTopBarFocus: _focusTopBar,
-                ),
+              child: _TvDestinationContent(
+                destination: currentDestination,
+                destinationScopeNodes: _destinationScopeNodes,
+                onRequestTopBarFocus: _focusTopBar,
               ),
             ),
           ],
@@ -581,23 +637,57 @@ class _BiliUtilityPill extends StatelessWidget {
 class _TvDestinationContent extends StatelessWidget {
   const _TvDestinationContent({
     required this.destination,
+    required this.destinationScopeNodes,
     required this.onRequestTopBarFocus,
   });
 
   final TvDestination destination;
+  final Map<TvDestination, FocusScopeNode> destinationScopeNodes;
   final VoidCallback onRequestTopBarFocus;
+
+  Widget _wrapPage(TvDestination pageDestination, Widget child) {
+    final active = destination == pageDestination;
+    return ExcludeFocus(
+      excluding: !active,
+      child: IgnorePointer(
+        ignoring: !active,
+        child: FocusScope(
+          node: destinationScopeNodes[pageDestination],
+          child: child,
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     return IndexedStack(
       index: destination.index,
       children: [
-        TvHomeScreen(onRequestRailFocus: onRequestTopBarFocus),
-        TvChannelsScreen(onRequestRailFocus: onRequestTopBarFocus),
-        TvSearchScreen(onRequestRailFocus: onRequestTopBarFocus),
-        TvHistoryScreen(onRequestRailFocus: onRequestTopBarFocus),
-        TvFavoritesScreen(onRequestRailFocus: onRequestTopBarFocus),
-        TvDownloadsScreen(onRequestRailFocus: onRequestTopBarFocus),
+        _wrapPage(
+          TvDestination.home,
+          TvHomeScreen(onRequestRailFocus: onRequestTopBarFocus),
+        ),
+        _wrapPage(
+          TvDestination.channels,
+          TvChannelsScreen(onRequestRailFocus: onRequestTopBarFocus),
+        ),
+        _wrapPage(
+          TvDestination.search,
+          TvSearchScreen(onRequestRailFocus: onRequestTopBarFocus),
+        ),
+        _wrapPage(
+          TvDestination.history,
+          TvHistoryScreen(onRequestRailFocus: onRequestTopBarFocus),
+        ),
+        _wrapPage(
+          TvDestination.favorites,
+          TvFavoritesScreen(onRequestRailFocus: onRequestTopBarFocus),
+        ),
+        _wrapPage(
+          TvDestination.downloads,
+          TvDownloadsScreen(onRequestRailFocus: onRequestTopBarFocus),
+        ),
       ],
     );
   }

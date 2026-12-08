@@ -55,21 +55,46 @@ class MediaKitPlayerController extends ValueNotifier<MediaKitPlayerValue> {
   MediaKitPlayerController.network(
     String url, {
     Map<String, String> httpHeaders = const {},
-  }) : this._(url, httpHeaders: httpHeaders);
+    VideoControllerConfiguration videoControllerConfiguration =
+        const VideoControllerConfiguration(),
+    Map<String, String> mpvProperties = const {},
+  }) : this._(
+         url,
+         httpHeaders: httpHeaders,
+         videoControllerConfiguration: videoControllerConfiguration,
+         mpvProperties: mpvProperties,
+       );
 
-  MediaKitPlayerController.file(File file) : this._(file.uri.toString());
+  MediaKitPlayerController.file(
+    File file, {
+    VideoControllerConfiguration videoControllerConfiguration =
+        const VideoControllerConfiguration(),
+    Map<String, String> mpvProperties = const {},
+  }) : this._(
+         file.uri.toString(),
+         videoControllerConfiguration: videoControllerConfiguration,
+         mpvProperties: mpvProperties,
+       );
 
   MediaKitPlayerController._(
     this._resource, {
     Map<String, String> httpHeaders = const {},
+    VideoControllerConfiguration videoControllerConfiguration =
+        const VideoControllerConfiguration(),
+    Map<String, String> mpvProperties = const {},
   }) : _httpHeaders = httpHeaders,
+       _mpvProperties = mpvProperties,
        player = Player(),
        super(const MediaKitPlayerValue()) {
-    videoController = VideoController(player);
+    videoController = VideoController(
+      player,
+      configuration: videoControllerConfiguration,
+    );
   }
 
   final String _resource;
   final Map<String, String> _httpHeaders;
+  final Map<String, String> _mpvProperties;
   final Player player;
   late final VideoController videoController;
   final List<StreamSubscription<dynamic>> _subscriptions = [];
@@ -103,6 +128,15 @@ class MediaKitPlayerController extends ValueNotifier<MediaKitPlayerValue> {
       player.stream.width.listen((width) => _updateVideoSize(width: width)),
       player.stream.height.listen((height) => _updateVideoSize(height: height)),
     ]);
+
+    if (_mpvProperties.isNotEmpty && player.platform is NativePlayer) {
+      final nativePlayer = player.platform! as NativePlayer;
+      for (final entry in _mpvProperties.entries) {
+        try {
+          await nativePlayer.setProperty(entry.key, entry.value);
+        } catch (_) {}
+      }
+    }
 
     await player.open(
       Media(
