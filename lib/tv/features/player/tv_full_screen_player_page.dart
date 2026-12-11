@@ -104,6 +104,13 @@ class _TvFullScreenPlayerPageState
   late final AppPlatformController _platformController;
   late final EpisodeHistoryRepository _historyRepository;
   bool _disposed = false;
+  bool? _lastPlaybackActive;
+
+  void _updatePlaybackActive(bool active) {
+    if (_lastPlaybackActive == active) return;
+    _lastPlaybackActive = active;
+    unawaited(_platformController.setPlaybackActive(active));
+  }
 
   @override
   void initState() {
@@ -149,7 +156,7 @@ class _TvFullScreenPlayerPageState
       );
       unawaited(controller.release());
     }
-    unawaited(_platformController.setPlaybackActive(false));
+    _updatePlaybackActive(false);
     _rootKeyFocusNode.dispose();
     _playPauseButtonFocusNode.dispose();
     super.dispose();
@@ -301,9 +308,9 @@ class _TvFullScreenPlayerPageState
             'dscale': 'bilinear',
             'dither': 'no',
             'cache': 'yes',
-            'cache-secs': '45',
-            'demuxer-max-bytes': '25165824',
-            'demuxer-max-back-bytes': '8388608',
+            'cache-secs': '25',
+            'demuxer-max-bytes': '12582912',
+            'demuxer-max-back-bytes': '4194304',
           }
         : const <String, String>{};
 
@@ -400,7 +407,7 @@ class _TvFullScreenPlayerPageState
           ? targetSelection
           : null;
       await nextController.play();
-      unawaited(_platformController.setPlaybackActive(true));
+      _updatePlaybackActive(true);
       if (mounted) {
         final buffering = nextController.value.isBuffering;
         setState(() {
@@ -479,7 +486,7 @@ class _TvFullScreenPlayerPageState
     final controller = _controller;
     if (controller == null || !mounted || _disposed) return;
     final val = controller.value;
-    unawaited(_platformController.setPlaybackActive(val.isPlaying));
+    _updatePlaybackActive(val.isPlaying);
     _maybeApplyPendingResume(controller);
 
     // Guard against mid-playback unexpected reset to 00:00 caused by
@@ -1042,52 +1049,43 @@ class _TvFullScreenPlayerPageState
                       ),
                     ),
                   ),
-                // Interactive 10-foot HUD overlay
-                AnimatedOpacity(
-                  opacity: _hudVisible && !_drawerOpen ? 1.0 : 0.0,
-                  duration: MediaQuery.disableAnimationsOf(context)
-                      ? Duration.zero
-                      : const Duration(milliseconds: 180),
-                  child: ExcludeFocus(
-                    excluding: !_controlsFocusActive || _drawerOpen,
-                    child: IgnorePointer(
-                      ignoring: !_hudVisible || _drawerOpen,
-                      child: _TvPlayerHudOverlay(
-                        title: title,
-                        episodeLabel: episodeLabel,
-                        sourceName: sourceName,
-                        controller: controller,
-                        seekPreviewPosition: _seekPreviewPosition,
-                        seekAccumulatedSeconds: _seekAccumulatedSeconds,
-                        controlsFocusActive: _controlsFocusActive,
-                        danmakuEnabled: danmakuEnabled,
-                        playbackSpeed: playbackSpeed,
-                        hasPrevEpisode: _hasPrevEpisode(detail, selection),
-                        hasNextEpisode: _hasNextEpisode(detail, selection),
-                        canSelectEpisodes:
-                            widget.overrideLocalRecord == null &&
-                            detail != null,
-                        playPauseFocusNode: _playPauseButtonFocusNode,
-                        onExit: () => Navigator.of(context).pop(),
-                        onTogglePlayPause: _togglePlayPause,
-                        onSeekBackward: () => _seekRelative(-_tvSeekStep),
-                        onSeekForward: () => _seekRelative(_tvSeekStep),
-                        onPrevEpisode: _playPrevEpisode,
-                        onNextEpisode: () => _playNextEpisode(),
-                        onOpenEpisodes: () =>
-                            _openDrawer(_TvPlayerDrawerTab.episodes),
-                        onOpenSpeed: () => _openDrawer(_TvPlayerDrawerTab.speed),
-                        onToggleDanmaku: () {
-                          final next = !danmakuEnabled;
-                          ref.read(danmakuEnabledProvider.notifier).state =
-                              next;
-                          _showToast(next ? '弹幕已开启' : '弹幕已关闭');
-                          _scheduleHudAutoHide();
-                        },
-                      ),
+                // Interactive 10-foot HUD overlay (unmounted when hidden so
+                // progress ValueListenableBuilder stops rebuilding at 0 alpha).
+                if (_hudVisible && !_drawerOpen)
+                  ExcludeFocus(
+                    excluding: !_controlsFocusActive,
+                    child: _TvPlayerHudOverlay(
+                      title: title,
+                      episodeLabel: episodeLabel,
+                      sourceName: sourceName,
+                      controller: controller,
+                      seekPreviewPosition: _seekPreviewPosition,
+                      seekAccumulatedSeconds: _seekAccumulatedSeconds,
+                      controlsFocusActive: _controlsFocusActive,
+                      danmakuEnabled: danmakuEnabled,
+                      playbackSpeed: playbackSpeed,
+                      hasPrevEpisode: _hasPrevEpisode(detail, selection),
+                      hasNextEpisode: _hasNextEpisode(detail, selection),
+                      canSelectEpisodes:
+                          widget.overrideLocalRecord == null && detail != null,
+                      playPauseFocusNode: _playPauseButtonFocusNode,
+                      onExit: () => Navigator.of(context).pop(),
+                      onTogglePlayPause: _togglePlayPause,
+                      onSeekBackward: () => _seekRelative(-_tvSeekStep),
+                      onSeekForward: () => _seekRelative(_tvSeekStep),
+                      onPrevEpisode: _playPrevEpisode,
+                      onNextEpisode: () => _playNextEpisode(),
+                      onOpenEpisodes: () =>
+                          _openDrawer(_TvPlayerDrawerTab.episodes),
+                      onOpenSpeed: () => _openDrawer(_TvPlayerDrawerTab.speed),
+                      onToggleDanmaku: () {
+                        final next = !danmakuEnabled;
+                        ref.read(danmakuEnabledProvider.notifier).state = next;
+                        _showToast(next ? '弹幕已开启' : '弹幕已关闭');
+                        _scheduleHudAutoHide();
+                      },
                     ),
                   ),
-                ),
                 // Right Slide-in Drawer (Episodes / Sources / Speed)
                 if (_drawerOpen)
                   Positioned.fill(
@@ -1941,8 +1939,10 @@ class _TvDanmakuOverlayState extends State<_TvDanmakuOverlay>
   int _scheduledLaneCount = -1;
 
   late final AnimationController _frameClock;
+  final ValueNotifier<int> _repaintSignal = ValueNotifier<int>(0);
   late Listenable _repaintListenable;
   late _TvDanmakuPainter _painter;
+  bool _hadVisibleDanmaku = false;
 
   final Stopwatch _stopwatch = Stopwatch();
   double _anchorPositionMs = 0;
@@ -1960,7 +1960,7 @@ class _TvDanmakuOverlayState extends State<_TvDanmakuOverlay>
       vsync: this,
       duration: const Duration(seconds: 1),
     );
-    _repaintListenable = Listenable.merge([_frameClock, widget.controller]);
+    _repaintListenable = Listenable.merge([_frameClock, _repaintSignal]);
     _painter = _TvDanmakuPainter(
       positionSeconds: _estimatedPositionSeconds,
       isInitialized: () => widget.controller.value.isInitialized,
@@ -1981,12 +1981,13 @@ class _TvDanmakuOverlayState extends State<_TvDanmakuOverlay>
       oldWidget.controller.removeListener(_syncFrameClock);
       widget.controller.addListener(_syncFrameClock);
       _painter.disposePainters();
-      _repaintListenable = Listenable.merge([_frameClock, widget.controller]);
+      _repaintListenable = Listenable.merge([_frameClock, _repaintSignal]);
       _painter = _TvDanmakuPainter(
         positionSeconds: _estimatedPositionSeconds,
         isInitialized: () => widget.controller.value.isInitialized,
         repaint: _repaintListenable,
       );
+      _hadVisibleDanmaku = false;
       _resetPositionAnchor();
       _syncFrameClock();
     }
@@ -1997,23 +1998,56 @@ class _TvDanmakuOverlayState extends State<_TvDanmakuOverlay>
     _painter.disposePainters();
     widget.controller.removeListener(_syncFrameClock);
     _frameClock.dispose();
+    _repaintSignal.dispose();
     _stopwatch.stop();
     super.dispose();
   }
 
   double get _clockMs => _stopwatch.elapsedMicroseconds / 1000.0;
 
-  void _syncFrameClock() {
+  bool _hasDanmakuAround(double positionSeconds, double speed) {
+    if (_schedule.isEmpty) return false;
+    final windowStart = positionSeconds - _tvDanmakuDurationSeconds - 0.5;
+    final lookahead = (0.75 * speed.clamp(1.0, 3.0)).toDouble();
+    final windowEnd = positionSeconds + lookahead;
+    var low = 0;
+    var high = _schedule.length;
+    while (low < high) {
+      final mid = (low + high) >> 1;
+      if (_schedule[mid].startSeconds < windowStart) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    return low < _schedule.length && _schedule[low].startSeconds <= windowEnd;
+  }
+
+  void _syncFrameClock({bool allowRepaintSignal = true}) {
     final value = widget.controller.value;
-    final shouldAnimate =
+    final posSec = value.position.inMilliseconds / 1000.0;
+    final hasNearby =
         value.isInitialized &&
-        value.isPlaying &&
-        !value.isBuffering &&
-        widget.items.isNotEmpty;
+        _hasDanmakuAround(posSec, value.playbackSpeed);
+    final shouldAnimate =
+        hasNearby && value.isPlaying && !value.isBuffering;
+
     if (shouldAnimate) {
-      if (!_frameClock.isAnimating) _frameClock.repeat();
-    } else if (_frameClock.isAnimating) {
-      _frameClock.stop();
+      _hadVisibleDanmaku = true;
+      if (!_frameClock.isAnimating) {
+        _resetPositionAnchor();
+        _frameClock.repeat();
+      }
+    } else {
+      if (_frameClock.isAnimating) {
+        _frameClock.stop();
+      }
+      if (hasNearby || _hadVisibleDanmaku) {
+        _hadVisibleDanmaku = hasNearby;
+        if (allowRepaintSignal) {
+          _repaintSignal.value++;
+        }
+      }
     }
   }
 
@@ -2210,7 +2244,7 @@ class _TvDanmakuOverlayState extends State<_TvDanmakuOverlay>
     _scheduledWidth = viewportWidth;
     _scheduledLaneCount = laneCount;
     _schedule = schedule;
-    _syncFrameClock();
+    _syncFrameClock(allowRepaintSignal: false);
   }
 
   @override

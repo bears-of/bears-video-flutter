@@ -113,23 +113,6 @@ flutter:
     - family: MiSans
       fonts:
         - asset: assets/fonts/MiSans-Regular.ttf
-          weight: 100
-        - asset: assets/fonts/MiSans-Regular.ttf
-          weight: 200
-        - asset: assets/fonts/MiSans-Regular.ttf
-          weight: 300
-        - asset: assets/fonts/MiSans-Regular.ttf
-          weight: 400
-        - asset: assets/fonts/MiSans-Regular.ttf
-          weight: 500
-        - asset: assets/fonts/MiSans-Regular.ttf
-          weight: 600
-        - asset: assets/fonts/MiSans-Regular.ttf
-          weight: 700
-        - asset: assets/fonts/MiSans-Regular.ttf
-          weight: 800
-        - asset: assets/fonts/MiSans-Regular.ttf
-          weight: 900
   assets:
     - assets/icons/lucide/
     - assets/images/empty_download.png
