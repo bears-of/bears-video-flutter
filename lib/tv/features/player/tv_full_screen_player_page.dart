@@ -64,6 +64,7 @@ class TvFullScreenPlayerPage extends ConsumerStatefulWidget {
 class _TvFullScreenPlayerPageState
     extends ConsumerState<TvFullScreenPlayerPage> {
   MediaKitPlayerController? _controller;
+  EpisodeSelection? _controllerSelection;
   String? _loadedSignature;
   bool _isInitializing = false;
   bool _isBuffering = false;
@@ -102,11 +103,6 @@ class _TvFullScreenPlayerPageState
   );
   late final AppPlatformController _platformController;
   late final EpisodeHistoryRepository _historyRepository;
-  EpisodeSelection _lastSelection = const EpisodeSelection(
-    sourceIndex: 0,
-    episodeIndex: 0,
-    historyRestored: false,
-  );
   bool _disposed = false;
 
   @override
@@ -114,7 +110,6 @@ class _TvFullScreenPlayerPageState
     super.initState();
     _platformController = ref.read(appPlatformControllerProvider);
     _historyRepository = ref.read(episodeHistoryRepositoryProvider);
-    _lastSelection = ref.read(episodeSelectionProvider(widget.videoId));
     _scheduleHudAutoHide();
     _progressSaveTimer = Timer.periodic(_tvProgressSaveInterval, (_) {
       unawaited(_persistProgress());
@@ -141,10 +136,17 @@ class _TvFullScreenPlayerPageState
     _progressSaveTimer?.cancel();
     _statusToastTimer?.cancel();
     final controller = _controller;
+    final controllerSelection = _controllerSelection;
     _controller = null;
+    _controllerSelection = null;
     if (controller != null) {
       controller.removeListener(_onPlayerValueChanged);
-      unawaited(_persistProgressForController(controller));
+      unawaited(
+        _persistProgressForController(
+          controller,
+          controllerSelection: controllerSelection,
+        ),
+      );
       unawaited(controller.release());
     }
     unawaited(_platformController.setPlaybackActive(false));
@@ -239,9 +241,13 @@ class _TvFullScreenPlayerPageState
   Future<void> _openMedia({
     required String signature,
     required VideoPlaybackData playbackData,
+    EpisodeSelection? selection,
   }) async {
     if (_loadedSignature == signature && _controller != null) return;
     _loadedSignature = signature;
+    _seekCommitTimer?.cancel();
+    _seekPreviewPosition = null;
+    _seekAccumulatedSeconds = 0;
     _completedTriggered = false;
     _pendingResumeTarget = null;
     _resumeWatchdogUntil = null;
@@ -254,9 +260,14 @@ class _TvFullScreenPlayerPageState
     _consecutiveSameSpotResets = 0;
 
     final previous = _controller;
+    final previousSelection = _controllerSelection;
     _controller = null;
+    _controllerSelection = null;
     if (previous != null) {
-      await _persistProgressForController(previous);
+      await _persistProgressForController(
+        previous,
+        controllerSelection: previousSelection,
+      );
       previous.removeListener(_onPlayerValueChanged);
       unawaited(previous.release());
     }
@@ -339,19 +350,26 @@ class _TvFullScreenPlayerPageState
       // apply resume after the stream duration & Android video surface are ready
       // (media_kit_video's Android widListener calls seek(Duration.zero) once
       // the surface attaches, which would otherwise wipe an early seek!).
-      final selection = ref.read(episodeSelectionProvider(widget.videoId));
+      final EpisodeSelection targetSelection =
+          selection ?? ref.read(episodeSelectionProvider(widget.videoId));
+      final switchedEpisode =
+          previousSelection != null &&
+          (previousSelection.sourceIndex != targetSelection.sourceIndex ||
+              previousSelection.episodeIndex != targetSelection.episodeIndex);
       if (widget.overrideLocalRecord == null) {
-        final history = await ref
-            .read(episodeHistoryRepositoryProvider)
-            .getHistory(widget.videoId);
-        if (history != null &&
-            history.sourceIndex == selection.sourceIndex &&
-            history.episodeIndex == selection.episodeIndex &&
-            history.watchedPositionMs > 5000) {
-          final savedTotal = history.totalDurationMs;
-          final resumeMs = history.watchedPositionMs;
-          if (savedTotal <= 0 || resumeMs < savedTotal - 15000) {
-            _pendingResumeTarget = Duration(milliseconds: resumeMs);
+        if (!switchedEpisode) {
+          final history = await ref
+              .read(episodeHistoryRepositoryProvider)
+              .getHistory(widget.videoId);
+          if (history != null &&
+              history.sourceIndex == targetSelection.sourceIndex &&
+              history.episodeIndex == targetSelection.episodeIndex &&
+              history.watchedPositionMs > 5000) {
+            final savedTotal = history.totalDurationMs;
+            final resumeMs = history.watchedPositionMs;
+            if (savedTotal <= 0 || resumeMs < savedTotal - 15000) {
+              _pendingResumeTarget = Duration(milliseconds: resumeMs);
+            }
           }
         }
         final detail = ref
@@ -363,16 +381,24 @@ class _TvFullScreenPlayerPageState
                 .read(episodeHistoryRepositoryProvider)
                 .savePlaybackMetadata(
                   videoId: widget.videoId,
-                  sourceIndex: selection.sourceIndex,
-                  episodeIndex: selection.episodeIndex,
+                  sourceIndex: targetSelection.sourceIndex,
+                  episodeIndex: targetSelection.episodeIndex,
                   videoDetail: detail,
                 ),
           );
         }
       }
 
+      if (!mounted || _loadedSignature != signature) {
+        await nextController.release();
+        return;
+      }
+
       nextController.addListener(_onPlayerValueChanged);
       _controller = nextController;
+      _controllerSelection = widget.overrideLocalRecord == null
+          ? targetSelection
+          : null;
       await nextController.play();
       unawaited(_platformController.setPlaybackActive(true));
       if (mounted) {
@@ -557,15 +583,32 @@ class _TvFullScreenPlayerPageState
   Future<void> _persistProgress() async {
     final controller = _controller;
     if (controller == null) return;
-    await _persistProgressForController(controller);
+    await _persistProgressForController(
+      controller,
+      controllerSelection: _controllerSelection,
+    );
   }
 
   Future<void> _persistProgressForController(
-    MediaKitPlayerController controller,
-  ) async {
+    MediaKitPlayerController controller, {
+    EpisodeSelection? controllerSelection,
+  }) async {
     if (widget.overrideLocalRecord != null) return;
     final val = controller.value;
     if (!val.isInitialized || val.duration <= Duration.zero) return;
+    final selection = controllerSelection;
+    if (selection == null) return;
+    if (mounted && !_disposed) {
+      final currentSelection = ref.read(
+        episodeSelectionProvider(widget.videoId),
+      );
+      if (currentSelection.sourceIndex != selection.sourceIndex ||
+          currentSelection.episodeIndex != selection.episodeIndex) {
+        // The user already switched to another source/episode; never save the
+        // previous controller's playback position under the new episode.
+        return;
+      }
+    }
     final pendingResume = _pendingResumeTarget;
     if (pendingResume != null &&
         val.position < pendingResume - const Duration(seconds: 3)) {
@@ -580,9 +623,6 @@ class _TvFullScreenPlayerPageState
       // Do not overwrite saved progress during an unexpected surface-reset glitch.
       return;
     }
-    final selection = mounted && !_disposed
-        ? ref.read(episodeSelectionProvider(widget.videoId))
-        : _lastSelection;
     try {
       await _historyRepository.savePlaybackProgress(
         videoId: widget.videoId,
@@ -817,7 +857,6 @@ class _TvFullScreenPlayerPageState
   @override
   Widget build(BuildContext context) {
     final selection = ref.watch(episodeSelectionProvider(widget.videoId));
-    _lastSelection = selection;
     final detailAsync = ref.watch(videoDetailProvider(widget.videoId));
     final detail = detailAsync.valueOrNull;
     final danmakuEnabled = ref.watch(danmakuEnabledProvider);
@@ -837,7 +876,11 @@ class _TvFullScreenPlayerPageState
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (mounted) {
                 unawaited(
-                  _openMedia(signature: sig, playbackData: playbackData),
+                  _openMedia(
+                    signature: sig,
+                    playbackData: playbackData,
+                    selection: selection,
+                  ),
                 );
               }
             });
