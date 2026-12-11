@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:bears_video/common/widgets/app_vector_icon.dart';
 import 'package:bears_video/features/home/home_channel_navigation.dart';
@@ -8,9 +9,12 @@ import 'package:bears_video/tv/features/player/tv_video_detail_page.dart';
 import 'package:bears_video/tv/features/shell/tv_shell_providers.dart';
 import 'package:bears_video/tv/theme/tv_theme.dart';
 import 'package:bears_video/tv/widgets/tv_focusable.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+
+const _tvImeChannel = MethodChannel('com.bearsof.bears_video/tv_ime');
 
 const _tvKeyboardKeys = <String>[
   'A', 'B', 'C', 'D', 'E', 'F',
@@ -41,6 +45,7 @@ class _TvSearchScreenState extends ConsumerState<TvSearchScreen> {
     debugLabel: 'tv-search-submit',
   );
   final FocusNode _firstKeyFocusNode = FocusNode(debugLabel: 'tv-search-key-A');
+  Timer? _imeAutoShowTimer;
 
   List<String> _history = const [];
   List<SearchVodItem> _results = const [];
@@ -64,6 +69,8 @@ class _TvSearchScreenState extends ConsumerState<TvSearchScreen> {
 
   @override
   void dispose() {
+    _imeAutoShowTimer?.cancel();
+    unawaited(_requestTvImeHide());
     _textFieldFocusNode
       ..removeListener(_onInputFocusChanged)
       ..dispose();
@@ -73,7 +80,41 @@ class _TvSearchScreenState extends ConsumerState<TvSearchScreen> {
     super.dispose();
   }
 
+  Future<void> _requestTvImeShow({bool forceWarmup = false}) async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _tvImeChannel.invokeMethod<bool>('showIme', <String, Object>{
+        'forceWarmup': forceWarmup,
+      });
+    } on MissingPluginException {
+      // Ignore in widget tests or non-Android hosts.
+    } catch (error) {
+      debugPrint('唤起电视系统输入法失败: $error');
+    }
+  }
+
+  Future<void> _requestTvImeHide() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _tvImeChannel.invokeMethod<bool>('hideIme');
+    } on MissingPluginException {
+      // Ignore in widget tests or non-Android hosts.
+    } catch (_) {}
+  }
+
   void _onInputFocusChanged() {
+    _imeAutoShowTimer?.cancel();
+    if (_textFieldFocusNode.hasFocus) {
+      // Brief settle delay so quickly pressing ArrowDown past the search box
+      // to reach the built-in A-Z keyboard does not needlessly summon the IME.
+      _imeAutoShowTimer = Timer(const Duration(milliseconds: 140), () {
+        if (mounted && _textFieldFocusNode.hasFocus) {
+          unawaited(_requestTvImeShow());
+        }
+      });
+    } else {
+      unawaited(_requestTvImeHide());
+    }
     if (mounted) setState(() {});
   }
 
@@ -81,6 +122,8 @@ class _TvSearchScreenState extends ConsumerState<TvSearchScreen> {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.arrowDown) {
+      _imeAutoShowTimer?.cancel();
+      unawaited(_requestTvImeHide());
       if (_searchButtonFocusNode.canRequestFocus) {
         _searchButtonFocusNode.requestFocus();
       } else {
@@ -89,15 +132,23 @@ class _TvSearchScreenState extends ConsumerState<TvSearchScreen> {
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowUp) {
+      _imeAutoShowTimer?.cancel();
+      unawaited(_requestTvImeHide());
       widget.onRequestRailFocus();
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.select ||
+        key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter ||
         key == LogicalKeyboardKey.gameButtonA) {
       if (_inputController.text.trim().isNotEmpty) {
         _submitSearch();
       } else {
-        unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
+        _imeAutoShowTimer?.cancel();
+        unawaited(
+          SystemChannels.textInput.invokeMethod<void>('TextInput.show'),
+        );
+        unawaited(_requestTvImeShow());
       }
       return KeyEventResult.handled;
     }
