@@ -172,7 +172,37 @@ jobs:
       - name: Run Flutter tests
         run: flutter test
 
+      - name: Configure Android release signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ANDROID_KEYSTORE_BASE64}" ]]; then
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not set; APKs will be signed with the debug keystore."
+            echo "RELEASE_SIGNING_ACTIVE=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          if [[ -z "${ANDROID_KEYSTORE_PASSWORD}" || -z "${ANDROID_KEY_ALIAS}" || -z "${ANDROID_KEY_PASSWORD}" ]]; then
+            echo "ANDROID_KEYSTORE_BASE64 is set, but ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD is missing." >&2
+            exit 1
+          fi
+
+          keystore_path="${RUNNER_TEMP}/release-keystore.jks"
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "$keystore_path"
+          chmod 600 "$keystore_path"
+          echo "ANDROID_KEYSTORE_PATH=$keystore_path" >> "$GITHUB_ENV"
+          echo "RELEASE_SIGNING_ACTIVE=true" >> "$GITHUB_ENV"
+
       - name: Build Android Mobile per-ABI APKs
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: >-
           flutter build apk --release --split-per-abi
           --target lib/main_mobile.dart
@@ -190,6 +220,10 @@ jobs:
           cp build/app/outputs/flutter-apk/app-x86_64-release.apk "dist/android/BearsVideo-${version}-android-x86_64.apk"
 
       - name: Build Android TV per-ABI APKs
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: >-
           flutter build apk --release --split-per-abi
           --target lib/main_tv.dart
@@ -205,6 +239,30 @@ jobs:
           cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "dist/android/BearsVideo-${version}-android-tv-armeabi-v7a.apk"
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/android/BearsVideo-${version}-android-tv-arm64-v8a.apk"
           cp build/app/outputs/flutter-apk/app-x86_64-release.apk "dist/android/BearsVideo-${version}-android-tv-x86_64.apk"
+
+      - name: Verify APK signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          apksigner="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -name apksigner | sort -V | tail -n 1)"
+          if [[ -z "$apksigner" ]]; then
+            echo "::warning::apksigner not found under ANDROID_HOME/build-tools; skipping signature print."
+            exit 0
+          fi
+          for apk in dist/android/*.apk; do
+            echo "Verifying $apk"
+            cert_info="$("$apksigner" verify --verbose --print-certs "$apk")"
+            echo "$cert_info"
+            if [[ "${RELEASE_SIGNING_ACTIVE:-false}" == "true" ]] && echo "$cert_info" | grep -q "CN=Android Debug"; then
+              echo "Release signing was expected, but $apk is still signed with Android Debug certificate!" >&2
+              exit 1
+            fi
+          done
+
+      - name: Clean up temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/release-keystore.jks"
 
       - name: Upload Android release files
         uses: actions/upload-artifact@v4
@@ -264,7 +322,37 @@ jobs:
       - name: Run Flutter tests
         run: flutter test
 
+      - name: Configure Android release signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ANDROID_KEYSTORE_BASE64}" ]]; then
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not set; APKs will be signed with the debug keystore."
+            echo "RELEASE_SIGNING_ACTIVE=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          if [[ -z "${ANDROID_KEYSTORE_PASSWORD}" || -z "${ANDROID_KEY_ALIAS}" || -z "${ANDROID_KEY_PASSWORD}" ]]; then
+            echo "ANDROID_KEYSTORE_BASE64 is set, but ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD is missing." >&2
+            exit 1
+          fi
+
+          keystore_path="${RUNNER_TEMP}/release-keystore.jks"
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "$keystore_path"
+          chmod 600 "$keystore_path"
+          echo "ANDROID_KEYSTORE_PATH=$keystore_path" >> "$GITHUB_ENV"
+          echo "RELEASE_SIGNING_ACTIVE=true" >> "$GITHUB_ENV"
+
       - name: Build Android 5.0+ TV APKs
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: >-
           flutter build apk --release --split-per-abi
           --target-platform android-arm,android-arm64
@@ -280,6 +368,30 @@ jobs:
           version="${{ needs.prepare.outputs.version }}"
           cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "dist/android5-tv/BearsVideo-${version}-android5-tv-armeabi-v7a.apk"
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/android5-tv/BearsVideo-${version}-android5-tv-arm64-v8a.apk"
+
+      - name: Verify APK signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          apksigner="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -name apksigner | sort -V | tail -n 1)"
+          if [[ -z "$apksigner" ]]; then
+            echo "::warning::apksigner not found under ANDROID_HOME/build-tools; skipping signature print."
+            exit 0
+          fi
+          for apk in dist/android5-tv/*.apk; do
+            echo "Verifying $apk"
+            cert_info="$("$apksigner" verify --verbose --print-certs "$apk")"
+            echo "$cert_info"
+            if [[ "${RELEASE_SIGNING_ACTIVE:-false}" == "true" ]] && echo "$cert_info" | grep -q "CN=Android Debug"; then
+              echo "Release signing was expected, but $apk is still signed with Android Debug certificate!" >&2
+              exit 1
+            fi
+          done
+
+      - name: Clean up temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/release-keystore.jks"
 
       - name: Upload Android 5.0+ TV release files
         uses: actions/upload-artifact@v4
