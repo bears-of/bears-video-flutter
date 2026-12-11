@@ -50,6 +50,7 @@ app.*.map.json
 /build
 /docs
 /installer/*.exe
+/installer/*.deb
 
 # Android release signing secrets (never commit!)
 /android/key.properties
